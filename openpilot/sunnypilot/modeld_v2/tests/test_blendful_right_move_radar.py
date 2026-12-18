@@ -1852,6 +1852,38 @@ class TestB3cDriverYield:
     assert 0.3 < back[0.5] < 0.7 and 0.8 < back[0.9] < 1.4 and 1.5 < back[0.99] < 2.4 and g[-1] > 0.999
 
 
+class TestC2ModeSwitch:
+  """Push 3 (found in the finish job): a Regular -> Right line switch restarts the idle Keep Right instance.  C2 reads the lines from the
+  reference (Regular) instance, which the switch does not restart, and its factor starts at Regular's whole share and glides: between
+  clear lines Regular's correction carries on as on 71bc931d3; with a line missing it fades without a step (before the fix: taken out
+  within 0.2 s at the final limiter's rate, also between clear lines, and back only after about 1.4 s)."""
+  @staticmethod
+  def switch_run(pr, frames=160, switch=100):
+    ctl = BlendfulCorrection()
+    out = []
+    for i in range(frames):
+      sc = Scene(v=15.0, center=0.5, k=1 / 150, pr=pr, lever=True)
+      # no radar data: Keep Right's own share a stays 0, so the delivered correction is Regular's share alone (C2 isolated)
+      ctl.update(sc.model_output(), 15.0, True, sc.k, LAT_T, MODE_REGULAR if i < switch else MODE_RIGHT, br.RightInputs())
+      out.append((ctl.c, ctl.k_up, ctl.right.a))
+    return np.array(out)
+
+  def test_clear_lines_keep_regulars_correction(self):
+    o = self.switch_run(0.9)
+    assert np.all(o[:, 2] == 0.0)
+    assert np.max(np.abs(o[100:, 0] - o[100:, 1])) < 1e-9
+
+  @pytest.mark.parametrize("pr", [0.0, 0.45])
+  def test_a_weak_or_missing_line_fades_regulars_share_without_a_step(self, pr):
+    o = self.switch_run(pr)
+    dc = np.diff(o[:, 0])
+    assert o[100, 0] > 0.95 * o[99, 0]  # no drop in the switch frame
+    assert np.max(np.abs(dc[99:])) < 0.35 * br.RELEASE * DT_MDL / 15.0 ** 2  # well below the final limiter's release rate
+    # the rate builds up over frames (two-stage factor; before the fix the rate stepped to the limiter's in one frame: ratio about 1)
+    assert np.max(np.abs(np.diff(dc[98:]))) < 0.6 * np.max(np.abs(dc[99:]))
+    assert abs(o[-1, 0] - (0.0 if pr == 0.0 else 0.5) * o[-1, 1]) < 0.02 * abs(o[-1, 1])  # ends at C2's value
+
+
 class TestSwitchConstantsGiveTodaysBehaviour:
   """Twin review S4 (Keep Right push 3): each switch constant of the build turns its behaviour off and gives the behaviour of the tree
   before the build (71bc931d3), checked on the scenes whose expectations the build changed; the log fields stay."""

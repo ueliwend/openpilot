@@ -470,6 +470,10 @@ class SmoothFactor:
     self.s1: float | None = None
     self.x = 1.0
 
+  def seed(self, x: float):
+    """Start from x (value and first stage), as if it had rested there: the next inputs glide away from it."""
+    self.s1 = self.x = float(x)
+
   def update(self, u: float, dt: float) -> float:
     u = float(u)
     if self.s1 is None:
@@ -951,6 +955,9 @@ class RightInputs:
   right_blinker: bool = False
   frame_dt: float = DT_MDL  # true interval between model frames (timestampEof), s
   ref_lane_width: float = LANE_WIDTH_DEFAULT  # the reference instance's filtered lane width (left limit with one reference)
+  # C2 (push 3): the reference (Regular) instance's 0.5 s filtered line probabilities (left, right), which a mode switch does not reset;
+  # None (direct callers, tests) = this instance's own filtered probabilities
+  ref_line_probs: tuple[float, float] | None = None
   c_delivered: float = 0.0  # last frame's delivered correction c, 1/m (rev 7.1: the detector's own-move estimate)
   lat_action_t: float = 0.275  # actuator delay, s (rev 7.1: the detector's own-move estimate)
   lat_active: bool = True  # carControl.latActive: the car follows the correction (fix 1: the own-move estimate is frozen while False)
@@ -1080,8 +1087,14 @@ class RightLineBlendful:
     self.force_regular_prev = force_regular
     probs_raw = mo['lane_lines_prob'][0, 1::2]
     probs = self.line_probs.update(probs_raw[1:3])
-    l_q = float(probs[0] * np.interp(np.interp(0.5 * look, X_IDXS, lstds[1]), LINE_STD, [1.0, 0.0]))
-    r_q = float(probs[1] * np.interp(np.interp(0.5 * look, X_IDXS, lstds[2]), LINE_STD, [1.0, 0.0]))
+    l_sf = np.interp(np.interp(0.5 * look, X_IDXS, lstds[1]), LINE_STD, [1.0, 0.0])
+    r_sf = np.interp(np.interp(0.5 * look, X_IDXS, lstds[2]), LINE_STD, [1.0, 0.0])
+    l_q = float(probs[0] * l_sf)
+    r_q = float(probs[1] * r_sf)
+    # C2 reads the lines as Regular does: the reference instance's filtered probabilities (not restarted with this instance, so a
+    # Regular -> Right line switch between clear lines does not take Regular's share out while this instance's filter starts from 0)
+    c2_probs = probs if p.ref_line_probs is None else p.ref_line_probs
+    c2_q = min(float(c2_probs[0] * l_sf), float(c2_probs[1] * r_sf))
     edge_ok = 'road_edges' in mo and 'road_edges_stds' in mo
     if edge_ok:
       edges = mo['road_edges'][0, :, :, 0]
@@ -1314,7 +1327,7 @@ class RightLineBlendful:
     # the Regular hand-back window stays Regular's (Q10)
     # C2 (owner 18 Dec 01:35): Regular's share fades with the weaker line's confidence; the left blinker's fade brings it back with the same
     # (smoothstepped) fade, the Regular hand-back window keeps it whole; the factor passes SmoothFactor (continuous value and rate)
-    f_lines = float(ss((min(l_q, r_q) - REGULAR_SHARE_LINES_Q[0]) / (REGULAR_SHARE_LINES_Q[1] - REGULAR_SHARE_LINES_Q[0])))
+    f_lines = float(ss((c2_q - REGULAR_SHARE_LINES_Q[0]) / (REGULAR_SHARE_LINES_Q[1] - REGULAR_SHARE_LINES_Q[0])))
     f_up = self.f_up.update(1.0 if force_regular else 1.0 - float(ss(self.f_blink)) * (1.0 - f_lines), dt)
     # B3c (owner 18 Dec 01:35): the driver's torque against Keep Right's correction (k > 0 is right, torque > 0 is left) lets Keep Right's
     # share give way continuously, to the model's own path
@@ -1477,6 +1490,7 @@ class BlendfulCorrection:
       self.right.reset()
     if mode == MODE_REGULAR and self.mode == MODE_RIGHT:
       self.right.episodes.reset()
+    from_regular = self.mode == MODE_REGULAR
     self.mode = mode
     # the right-line instance runs in Right line, and in Regular while its share a is still handed back or its yield phase still runs, so
     # the yield cap acts in the hand-back window for as long as the yield lasts (B2); rev 8: also while its hand-over holds (before rev 8
@@ -1493,11 +1507,14 @@ class BlendfulCorrection:
     self.k_up = self.reference.update(mo, v_ego, active, model_curvature, enabled=True)
     k0_up = self.k_up / f
     p.ref_lane_width = float(self.reference.lane_width.x)
+    p.ref_line_probs = (float(self.reference.line_probs.x[0]), float(self.reference.line_probs.x[1]))
     p.c_delivered, p.lat_action_t = self.c, float(lat_action_t)
     res = RightResult()
     if right_runs:
       if self.right_idle:  # the instance was not running (Regular with a = 0): its filters are stale
         self.right.reset()
+        if from_regular:  # C2 (push 3): Regular's share was whole in Regular; it glides from there to the lines' value, no step
+          self.right.f_up.seed(1.0)
       self.right_idle = False
       res = self.right.update(mo, v_ego, active, model_curvature, k0_up, p, force_regular=(mode == MODE_REGULAR))
       k0_target = res.k0
