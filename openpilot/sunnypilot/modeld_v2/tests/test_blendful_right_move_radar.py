@@ -1841,3 +1841,69 @@ class TestB3cDriverYield:
     for tq in (25.0, -200.0):  # below the 30 raw floor; or the driver steers right, with Keep Right
       o = self.run(lambda i, tq=tq: tq if i >= 300 else 0.0, frames=360)
       assert np.all(o[:, 1] == 1.0) and np.all(o[:, 0] == base[:, 0])
+
+  def test_the_return_after_the_let_go_is_the_fast_one(self):
+    # owner 18 Dec 14:05 ("the fast one"): the return's first stage has the yield's own 0.25 s, so the share is back about as fast as it
+    # went (two stages of 0.25 s: half in about 0.5 s, 90 % in about 1 s, 99 % in about 2 s after the let-go)
+    assert br.DRIVER_YIELD_TAU_RISE == br.SMOOTH_STAGE_TAU
+    g = self.run(lambda i: 200.0 if 300 <= i < 360 else 0.0, frames=480)[:, 1]
+    assert g[359] < 0.01
+    back = {q: int(np.argmax(g[360:] >= q)) * DT_MDL for q in (0.5, 0.9, 0.99)}
+    assert 0.3 < back[0.5] < 0.7 and 0.8 < back[0.9] < 1.4 and 1.5 < back[0.99] < 2.4 and g[-1] > 0.999
+
+
+class TestSwitchConstantsGiveTodaysBehaviour:
+  """Twin review S4 (Keep Right push 3): each switch constant of the build turns its behaviour off and gives the behaviour of the tree
+  before the build (71bc931d3), checked on the scenes whose expectations the build changed; the log fields stay."""
+  C2_OFF, B3C_OFF = (-2.0, -1.0), (1e9, 2e9)
+
+  @pytest.mark.parametrize("kmh", [30, 80])
+  def test_c2_off_no_right_line_is_regular_again(self, kmh, monkeypatch):
+    # 71bc931d3 (owner 13 Nov 11:23): without a right line Right line is Regular, also while the detector factor deviates
+    monkeypatch.setattr(br, 'REGULAR_SHARE_LINES_Q', self.C2_OFF)
+    yr, fd = TestRev8DetectorToTheModelPath.wander_loop(MODE_RIGHT, kmh)
+    yg, _ = TestRev8DetectorToTheModelPath.wander_loop(MODE_REGULAR, kmh)
+    yo, _ = TestRev8DetectorToTheModelPath.wander_loop(MODE_OFF, kmh)
+    assert (fd < 1.0).mean() > 0.2
+    assert np.abs(yr - yg).max() < 1e-9
+    assert np.abs(yr - yo).max() > 0.05  # not the model's own path (the C2 result): the comparison is not empty
+
+  @pytest.mark.parametrize("kmh", SPEEDS)
+  def test_c2_off_resting_left_keeps_the_old_margins(self, kmh, monkeypatch):
+    # 71bc931d3's expectations of test_regular_resting_left_of_the_centre (rev 6.12 E3): at most 2 cm left of Regular on the way, and more
+    # than 2 cm right of it where the larger right-line correction is delivered; Regular's share in Right line stays whole
+    monkeypatch.setattr(br, 'REGULAR_SHARE_LINES_Q', self.C2_OFF)
+    t, y, vs, tg, tc, src, fol = scene_loop(kmh, 'resting', seconds=60.0)
+    lg = scene_loop.last_log
+    tr, yr, *_ = scene_loop(kmh, 'resting', seconds=60.0, regular=True)
+    g = (t >= 0) & (tr >= 0)
+    assert np.all(y[g] >= yr[g] - 0.02)
+    assert lg['f_up'] == 1.0
+    if src[-1] != br.DELIVER_REGULAR:
+      assert y[-1] > yr[-1] + 0.02
+
+  def test_a8_off_is_the_old_rebase(self, monkeypatch):
+    # A8_SWITCH_CAP = False: the move limiter rebases an outward switch by the whole switch part as on 71bc931d3, also when the centre limit
+    # is passed (bit for bit the run without a centre limit); the held target ends metres left of the centre, as before the build
+    monkeypatch.setattr(br, 'A8_SWITCH_CAP', False)
+    runs = []
+    for c_given in (True, False):
+      m = MoveSpeedLimit()
+      y_r, c = np.full(br.NX, 1.75), np.zeros(br.NX)
+      t4 = c + 0.5
+      ts = [m.update(y_r, t4, 1.0, np.zeros(br.NX), 15.0, DT_MDL, True, c_ctr=c if c_given else None).copy()]
+      for i in range(60):
+        sw = np.full(br.NX, 3.0 / 40) if i < 40 else np.zeros(br.NX)
+        y_r, c, t4 = y_r + sw, c + sw, t4 + sw
+        ts.append(m.update(y_r, t4, 1.0, sw, 15.0, DT_MDL, False, c_ctr=c.copy() if c_given else None).copy())
+      runs.append(np.array(ts))
+    assert np.array_equal(runs[0], runs[1])
+    assert np.all(runs[0][-1] - c < -2.0)
+
+  def test_b3c_off_torque_changes_nothing(self, monkeypatch):
+    # DRIVER_YIELD_TORQUE = (1e9, 2e9): no torque yields Keep Right (71bc931d3 had no torque input); the factor stays exactly 1
+    monkeypatch.setattr(br, 'DRIVER_YIELD_TORQUE', self.B3C_OFF)
+    base = TestB3cDriverYield.run(lambda i: 0.0, frames=420)
+    for tq in (200.0, -200.0, 1e4):
+      o = TestB3cDriverYield.run(lambda i, tq=tq: tq if 300 <= i < 360 else 0.0, frames=420)
+      assert np.all(o[:, 1] == 1.0) and np.all(o[:, 0] == base[:, 0])
