@@ -110,7 +110,10 @@ class LongitudinalPlannerSP:
   def _gps(self, sm: messaging.SubMaster):
     """-> (message, new fix this cycle, age in s from the message's log time)"""
     gps = sm[self.gps_service]
-    if sm.recv_frame[self.gps_service] == 0:
+    # comma's longitudinal maneuver harness (selfdrive/test/longitudinal_maneuvers/plant.py) passes a plain dict of messages, without
+    # SubMaster's receive bookkeeping: read that as "no fix received yet", as a SubMaster before its first GPS message
+    recv_frame = getattr(sm, 'recv_frame', None)
+    if recv_frame is None or recv_frame[self.gps_service] == 0:
       return gps, False, math.inf
     return gps, bool(sm.updated[self.gps_service]), max(0.0, (sm.logMonoTime['carState'] - sm.logMonoTime[self.gps_service]) * 1e-9)
 
