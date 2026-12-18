@@ -4,14 +4,17 @@ from openpilot.common.parameterized import parameterized_class
 
 from openpilot.cereal import log
 
-from openpilot.selfdrive.controls.lib.longitudinal_mpc_lib.long_mpc import get_safe_obstacle_distance, get_stopped_equivalence_factor, get_T_FOLLOW
+from openpilot.selfdrive.controls.lib.longitudinal_mpc_lib.long_mpc import get_safe_obstacle_distance, get_stopped_equivalence_factor, get_T_FOLLOW, \
+                                                                           STOP_DISTANCE
+from openpilot.selfdrive.controls.lib.longitudinal_mpc_lib.stop_gap import stop_gap_shift_target
 from openpilot.selfdrive.test.longitudinal_maneuvers.maneuver import Maneuver
 
 
 def desired_follow_distance(v_ego, v_lead, t_follow=None):
   if t_follow is None:
     t_follow = get_T_FOLLOW()
-  return get_safe_obstacle_distance(v_ego, t_follow) - get_stopped_equivalence_factor(v_lead)
+  # Inster 3C: the plant's lead is a radar lead, so below 20 km/h the wanted distance is smaller (3 m at standstill)
+  return get_safe_obstacle_distance(v_ego, t_follow) - get_stopped_equivalence_factor(v_lead) - stop_gap_shift_target(v_ego, STOP_DISTANCE)
 
 def run_following_distance_simulation(v_lead, t_end=100.0, personality=0):
   man = Maneuver(

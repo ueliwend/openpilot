@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import json
 import os
 import time
 import numpy as np
@@ -9,13 +10,14 @@ from openpilot.common.swaglog import cloudlog
 # WARNING: imports outside of constants will not trigger a rebuild
 from openpilot.selfdrive.modeld.constants import index_function
 from openpilot.selfdrive.controls.radard import _LEAD_ACCEL_TAU
+from openpilot.selfdrive.controls.lib.longitudinal_mpc_lib.stop_gap import StopGapShift
 
 if __name__ == '__main__':  # generating code
   from acados.acados_template import AcadosModel, AcadosOcp, AcadosOcpSolver
 else:
   from openpilot.selfdrive.controls.lib.longitudinal_mpc_lib.c_generated_code.acados_ocp_solver_pyx import AcadosOcpSolverCython
 
-from casadi import SX, vertcat
+from casadi import SX, vertcat, fmin, fmax
 
 MODEL_NAME = 'long'
 LONG_MPC_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -27,7 +29,7 @@ MPC_SOURCES = (LongitudinalPlanSource.lead0, LongitudinalPlanSource.lead1)
 
 X_DIM = 3
 U_DIM = 1
-PARAM_DIM = 6
+PARAM_DIM = 12
 COST_E_DIM = 5
 COST_DIM = COST_E_DIM + 1
 CONSTR_DIM = 4
@@ -55,6 +57,17 @@ FCW_IDXS = T_IDXS < 5.0
 T_DIFFS = np.diff(T_IDXS, prepend=[0.])
 COMFORT_BRAKE = 2.5
 STOP_DISTANCE = 6.0
+# Inster (option 3B, earlier and gentler approach). While closing in on a slower lead, the cost's wanted distance plans the speed
+# difference away at COMFORT_BRAKE_CLOSE instead of COMFORT_BRAKE: per lead i the cost's obstacle is
+#   x_obs_i - k_i * w_i * (v_ego^2 - v_lead_i^2),  w_i = smoothstep((v_ego - v_lead_i) / V_CLOSE_RAMP)
+# and the cost takes the nearer of the two leads (continuous). Only the cost changes: steady following (v_ego = v_lead), the
+# obstacle, the danger zone (constraint, still on min(x_obs_i) and COMFORT_BRAKE), FCW and the limits keep today's values.
+# k_i = K_CLOSE * smoothstep(current closing speed / V_CLOSE_RAMP) for a present lead, 0 for the fake lead: a lead that is faster
+# now (catching up, starting behind it) gets no extra anywhere in the plan.
+# Design: inster-dev results/2026-12-17_long_vehicle_ahead/DESIGN.md
+COMFORT_BRAKE_CLOSE = 1.8
+K_CLOSE = 1. / (2 * COMFORT_BRAKE_CLOSE) - 1. / (2 * COMFORT_BRAKE)
+V_CLOSE_RAMP = 2.0  # m/s of closing speed over which the extra fades in (radar speed noise +-0.3 m/s gives <= 0.1 m)
 MIN_X_LEAD_FACTOR = 0.5
 
 def get_jerk_factor(personality=log.LongitudinalPersonality.standard):
@@ -84,6 +97,12 @@ def get_stopped_equivalence_factor(v_lead):
 def get_safe_obstacle_distance(v_ego, t_follow):
   return (v_ego**2) / (2 * COMFORT_BRAKE) + t_follow * v_ego + STOP_DISTANCE
 
+def smoothstep(s):
+  # C1 ramp 0 -> 1 on [0, 1] (numpy)
+  s = np.clip(s, 0., 1.)
+  return s * s * (3. - 2. * s)
+
+
 def gen_long_model():
   model = AcadosModel()
   model.name = MODEL_NAME
@@ -109,7 +128,10 @@ def gen_long_model():
   a_prev = SX.sym('a_prev')
   lead_t_follow = SX.sym('lead_t_follow')
   lead_danger_factor = SX.sym('lead_danger_factor')
-  model.p = vertcat(a_min, a_max, x_obstacle, a_prev, lead_t_follow, lead_danger_factor)
+  x_obs_0, v_lead_0, k_close_0 = SX.sym('x_obs_0'), SX.sym('v_lead_0'), SX.sym('k_close_0')
+  x_obs_1, v_lead_1, k_close_1 = SX.sym('x_obs_1'), SX.sym('v_lead_1'), SX.sym('k_close_1')
+  model.p = vertcat(a_min, a_max, x_obstacle, a_prev, lead_t_follow, lead_danger_factor,
+                    x_obs_0, v_lead_0, k_close_0, x_obs_1, v_lead_1, k_close_1)
 
   # dynamics model
   f_expl = vertcat(v_ego, a_ego, j_ego)
@@ -144,17 +166,25 @@ def gen_long_ocp():
   a_prev = ocp.model.p[3]
   lead_t_follow = ocp.model.p[4]
   lead_danger_factor = ocp.model.p[5]
+  x_obs_0, v_lead_0, k_close_0 = ocp.model.p[6], ocp.model.p[7], ocp.model.p[8]
+  x_obs_1, v_lead_1, k_close_1 = ocp.model.p[9], ocp.model.p[10], ocp.model.p[11]
 
   ocp.cost.yref = np.zeros((COST_DIM, ))
   ocp.cost.yref_e = np.zeros((COST_E_DIM, ))
 
   desired_dist_comfort = get_safe_obstacle_distance(v_ego, lead_t_follow)
 
+  # cost only (3B): each lead's obstacle moved nearer by the extra room of planning with COMFORT_BRAKE_CLOSE while closing in
+  def close_obstacle(x_obs, v_lead, k_close):
+    s = fmin(fmax((v_ego - v_lead) / V_CLOSE_RAMP, 0.), 1.)
+    return x_obs - k_close * (s * s * (3. - 2. * s)) * (v_ego**2 - v_lead**2)
+  x_obstacle_cost = fmin(close_obstacle(x_obs_0, v_lead_0, k_close_0), close_obstacle(x_obs_1, v_lead_1, k_close_1))
+
   # The main cost in normal operation is how close you are to the "desired" distance
   # from an obstacle at every timestep. This obstacle can be a lead car
   # or other object. In e2e mode we can use x_position targets as a cost
   # instead.
-  costs = [((x_obstacle - x_ego) - (desired_dist_comfort)) / (v_ego + 10.),
+  costs = [((x_obstacle_cost - x_ego) - (desired_dist_comfort)) / (v_ego + 10.),
            x_ego,
            v_ego,
            a_ego,
@@ -174,7 +204,7 @@ def gen_long_ocp():
 
   x0 = np.zeros(X_DIM)
   ocp.constraints.x0 = x0
-  ocp.parameter_values = np.array([-1.2, 1.2, 0.0, 0.0, get_T_FOLLOW(), LEAD_DANGER_FACTOR])
+  ocp.parameter_values = np.array([-1.2, 1.2, 0.0, 0.0, get_T_FOLLOW(), LEAD_DANGER_FACTOR, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
 
 
   # We put all constraint cost weights to 0 and only set them at runtime
@@ -211,11 +241,30 @@ def gen_long_ocp():
   return ocp
 
 
+def check_generated_param_dim():
+  # the generated solver must have this file's parameter count (3B made it 12): a stale prebuilt solver fails loudly here
+  try:
+    with open(JSON_FILE) as f:
+      n_p = int(json.load(f)['dims']['np'])
+  except (OSError, KeyError, ValueError):
+    return
+  if n_p != PARAM_DIM:
+    raise RuntimeError(f"long MPC solver was generated with {n_p} parameters, long_mpc.py needs {PARAM_DIM}: rebuild (scons)")
+
+
 class LongitudinalMpc:
   def __init__(self, dt=DT_MDL):
     self.dt = dt
+    check_generated_param_dim()
     self.solver = AcadosOcpSolverCython(MODEL_NAME, ACADOS_SOLVER_TYPE, N)
+    self.k_close = K_CLOSE  # 0 = today's cost
+    self.close_extra = 0.0  # m, extra wanted distance at stage 0 (3B), for tests and logs
+    # Inster 3C: smaller standstill gap behind a radar-confirmed lead (stop_gap.py); one state per lead slot
+    self.stop_gap = [StopGapShift(dt), StopGapShift(dt)]
+    self.stop_gap_shift = [0.0, 0.0]  # m, the shifts used in the last update (tests and logs)
     self.reset()
+    cloudlog.event("long_mpc_close_brake", comfort_brake=COMFORT_BRAKE, comfort_brake_close=COMFORT_BRAKE_CLOSE,
+                   k_close=round(K_CLOSE, 6), v_close_ramp=V_CLOSE_RAMP, param_dim=PARAM_DIM)
     self.source = LongitudinalPlanSource.cruise
 
   def reset(self):
@@ -319,8 +368,27 @@ class LongitudinalMpc:
     lead_0_obstacle = lead_xv_0[:,0] + get_stopped_equivalence_factor(lead_xv_0[:,1])
     lead_1_obstacle = lead_xv_1[:,0] + get_stopped_equivalence_factor(lead_xv_1[:,1])
 
+    # Inster 3C: below 20 km/h the wanted distance to a radar-confirmed lead shrinks towards 3 m at standstill (stop_gap.py),
+    # applied as a shift of that lead's obstacle over the whole horizon (cost and danger zone; FCW keeps the real lead)
+    v0 = self.x0[1]
+    desired_now = get_safe_obstacle_distance(v0, t_follow)
+    for i, (lead, obstacle) in enumerate(((radarstate.leadOne, lead_0_obstacle), (radarstate.leadTwo, lead_1_obstacle))):
+      self.stop_gap_shift[i] = self.stop_gap[i].update(lead, v0, obstacle[0], desired_now, STOP_DISTANCE)
+    # a lead held by stop_gap (near, still, lost by the radar) is taken as standing: no extrapolation of the camera's speed
+    if self.stop_gap[0].held:
+      lead_0_obstacle = np.full_like(lead_0_obstacle, lead_xv_0[0, 0])
+    if self.stop_gap[1].held:
+      lead_1_obstacle = np.full_like(lead_1_obstacle, lead_xv_1[0, 0])
+    lead_0_obstacle = lead_0_obstacle + self.stop_gap_shift[0]
+    lead_1_obstacle = lead_1_obstacle + self.stop_gap_shift[1]
+
     x_obstacles = np.column_stack([lead_0_obstacle, lead_1_obstacle])
     self.source = MPC_SOURCES[np.argmin(x_obstacles[0])]
+
+    # 3B: per lead the gain, faded in with the current closing speed; 0 for an absent (fake) lead
+    v0 = self.x0[1]
+    k_0 = self.k_close * smoothstep((v0 - lead_xv_0[0,1]) / V_CLOSE_RAMP) if radarstate.leadOne.present else 0.0
+    k_1 = self.k_close * smoothstep((v0 - lead_xv_1[0,1]) / V_CLOSE_RAMP) if radarstate.leadTwo.present else 0.0
 
     self.yref[:,:] = 0.0
     for i in range(N):
@@ -333,6 +401,14 @@ class LongitudinalMpc:
     self.params[:,3] = np.copy(self.a_prev)
     self.params[:,4] = t_follow
     self.params[:,5] = LEAD_DANGER_FACTOR
+    self.params[:,6] = lead_0_obstacle
+    self.params[:,7] = lead_xv_0[:,1]
+    self.params[:,8] = k_0
+    self.params[:,9] = lead_1_obstacle
+    self.params[:,10] = lead_xv_1[:,1]
+    self.params[:,11] = k_1
+    extra = [k * smoothstep((v0 - xv[0,1]) / V_CLOSE_RAMP) * (v0**2 - xv[0,1]**2) for k, xv in ((k_0, lead_xv_0), (k_1, lead_xv_1))]
+    self.close_extra = float(x_obstacles[0].min() - min(x_obstacles[0,0] - extra[0], x_obstacles[0,1] - extra[1]))
 
     self.run()
     if (np.any(lead_xv_0[FCW_IDXS,0] - self.x_sol[FCW_IDXS,0] < CRASH_DISTANCE) and
