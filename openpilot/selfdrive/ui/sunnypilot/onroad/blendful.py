@@ -25,6 +25,7 @@ class BlendfulRenderer:
     self._rect_relative = rect_relative
     self._center_points = np.empty((0, 2), dtype=np.float32)
     self._trust = 0.0
+    self._right_line = False
     self._font = gui_app.font(FontWeight.BOLD)
     self._pull_display = FirstOrderFilter(0.0, 0.5, DT_MDL)
     self._trust_display = FirstOrderFilter(0.0, 0.5, DT_MDL)
@@ -35,10 +36,15 @@ class BlendfulRenderer:
     inster = ui_state.sm['blendfulInster']  # A8 fields live in their own message since rev 7.1
     right_line = inster.blendfulMode == 2  # Right line: draw the target T, strength from the right-line part
     shown = inster.blendfulAuthority > 0.0 if right_line else blendful.blendfulTrust > 0.0
+    self._right_line = right_line
     if ui_state.sm.updated['modelDataV2SP']:
       self._alpha.update(float(shown))
       if shown:
-        self._trust = max(inster.blendfulAuthority * inster.blendfulStrength, 0.05) if right_line else blendful.blendfulTrust
+        # A5 (Keep Right build 18 Dec 2026): in Right line the cyan line is as strong as Keep Right's pull: its effective strength
+        # (authority x strength x detector gain x driver yield, 0 in a hand-over to the model's path), continuous, no floor
+        eff = (inster.blendfulAuthority * inster.blendfulStrength * inster.blendfulDetectorGain * inster.blendfulDriverYield
+               * (0.0 if inster.blendfulHandOver else 1.0))
+        self._trust = eff if right_line else blendful.blendfulTrust
       if self._readout:
         lookahead = max(ui_state.sm['carState'].vEgo * LOOKAHEAD_TIME, MIN_LOOKAHEAD)
         self._pull_display.update(blendful.blendfulCurvature * lookahead ** 2 / 2)
@@ -50,7 +56,8 @@ class BlendfulRenderer:
       self._center_points = np.empty((0, 2), dtype=np.float32)
       return
 
-    target = list(inster.blendfulTarget)
+    # A8 (a): the target the delivered correction steers to (older logs / builds without it: the right-line target)
+    target = list(inster.blendfulDrawnTarget) or list(inster.blendfulTarget)
     if right_line and shown and len(target) == len(left):
       center = left.copy()
       center[:, 1] = target
@@ -72,9 +79,11 @@ class BlendfulRenderer:
   def draw(self, rect: rl.Rectangle) -> None:
     if not UIStateSP.lateral_active(ui_state):
       return
-    if self._center_points.size and self._trust > 0.05:
+    # A5: Right line opacity = Keep Right's effective strength (no 20 % floor, no on / off step); Regular as before
+    opacity = float(np.clip(self._trust, 0.0, 1.0)) if self._right_line else float(np.clip(self._trust, 0.2, 1.0))
+    if self._center_points.size and (opacity > 0.01 if self._right_line else self._trust > 0.05):
       points = self._center_points + (rect.x, rect.y) if self._rect_relative else self._center_points
-      draw_polygon(rect, points, self._color(BLENDFUL_COLOR, np.clip(self._trust, 0.2, 1.0) * 255))
+      draw_polygon(rect, points, self._color(BLENDFUL_COLOR, opacity * 255))
     if self._center_points.size and self._readout:
       self._draw_readout(rect)
 

@@ -816,4 +816,5 @@ struct BlendfulInster @0xa4f1eb3323f5f582 {
   blendfulRegularShare @98 :Float32;  # C2: factor on Regular's centring share in Right line (1 between two clear lines, 0 with a weak or missing line; 1 in the left blinker's hand-back)
   blendfulStartCentreCap @99 :Float32;  # A8: m of this frame's outward switch part NOT rebased into the move-speed limiter's start (it would have held the right-line target left of the centre limit; at L; 0 = none)
   blendfulDriverYield @100 :Float32;  # B3c: factor on Keep Right's share, 1 = no yield, 0 = given way to the driver's torque against its correction (two-stage filtered)
+  blendfulDrawnTarget @101 :List(Float32);  # A8 (a): the target the delivered correction steers to, per model x index (Right line; the cyan line): blendfulTarget, or the centre limit where Regular's correction is delivered with the target left of it
 }

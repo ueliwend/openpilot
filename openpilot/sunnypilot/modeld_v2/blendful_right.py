@@ -1340,6 +1340,9 @@ class RightLineBlendful:
       'cand_conf': np.array([float(lim_l.present), float(edge_ok), float(lim_r.present), float(edge_ok)]),
       'cand_weight': np.array([w_line_l, 1.0 - w_line_l, w_at[0], w_at[1]]),
       'reference': np.array([np.interp(iL, X_IDXS, y_l), np.interp(iL, X_IDXS, y_r)]), 'target': target,
+      # A8 (a): the target the delivered correction steers to: where Regular's correction is delivered (larger-of, target left of the
+      # centre) the car is steered toward the centre, never toward a right-line target left of it
+      'drawn_target': np.maximum(target, c_ctr) if delivered == DELIVER_REGULAR else target,
       'line_hold': w_at[0], 'blend_reference': float(np.interp(iL, X_IDXS, lim_r.raw)),
       'q_unified': np.array([q_L, q_R]), 'q_candidates': np.array(qraw), 'q_strength_lr': np.array([ws_l, ws_r]),
       'limit_raw_l': float(np.interp(iL, X_IDXS, lim_l.raw)),
@@ -1658,3 +1661,4 @@ def fill_log(builder, ctl: BlendfulCorrection, mode: int, v_ego: float) -> None:
   builder.blendfulReference = [float(x) for x in lg['reference']]
   if mode == MODE_RIGHT:
     builder.blendfulTarget = [float(x) for x in lg['target']]
+    builder.blendfulDrawnTarget = [float(x) for x in lg['drawn_target']]  # A8 (a): what the cyan line shows
