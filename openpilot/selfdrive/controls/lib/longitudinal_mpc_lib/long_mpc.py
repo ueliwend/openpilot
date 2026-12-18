@@ -68,6 +68,7 @@ STOP_DISTANCE = 6.0
 COMFORT_BRAKE_CLOSE = 1.8
 K_CLOSE = 1. / (2 * COMFORT_BRAKE_CLOSE) - 1. / (2 * COMFORT_BRAKE)
 V_CLOSE_RAMP = 2.0  # m/s of closing speed over which the extra fades in (radar speed noise +-0.3 m/s gives <= 0.1 m)
+CLOSE_V_LP_TAU = 1.0  # s, low-pass of the lead speed used in 3B's extra only (owner 18 Dec 12:47: "3B (tau 1 s)")
 MIN_X_LEAD_FACTOR = 0.5
 
 def get_jerk_factor(personality=log.LongitudinalPersonality.standard):
@@ -259,6 +260,7 @@ class LongitudinalMpc:
     self.solver = AcadosOcpSolverCython(MODEL_NAME, ACADOS_SOLVER_TYPE, N)
     self.k_close = K_CLOSE  # 0 = today's cost
     self.close_extra = 0.0  # m, extra wanted distance at stage 0 (3B), for tests and logs
+    self.v_lead_lp = [None, None]  # m/s, 3B's low-passed lead speed per lead slot (None = restart)
     # Inster 3C: smaller standstill gap behind a radar-confirmed lead (stop_gap.py); one state per lead slot
     self.stop_gap = [StopGapShift(dt), StopGapShift(dt)]
     self.stop_gap_shift = [0.0, 0.0]  # m, the shifts used in the last update (tests and logs)
@@ -385,10 +387,25 @@ class LongitudinalMpc:
     x_obstacles = np.column_stack([lead_0_obstacle, lead_1_obstacle])
     self.source = MPC_SOURCES[np.argmin(x_obstacles[0])]
 
-    # 3B: per lead the gain, faded in with the current closing speed; 0 for an absent (fake) lead
+    # 3B: per lead the gain, faded in with the current closing speed; 0 for an absent (fake) lead. The lead speed used in 3B's
+    # extra only (gain and the cost's per-stage lead speed; not the obstacle, the constraint or FCW) is low-passed with
+    # CLOSE_V_LP_TAU (first order, restarted when the lead was absent): lead-source switches no longer jump 3B's extra
+    # (inster-dev results/2026-12-18_long_lead_source: reversals 5.25 -> 5.08 / min on today's lead, 4.70 with S3radn).
     v0 = self.x0[1]
-    k_0 = self.k_close * smoothstep((v0 - lead_xv_0[0,1]) / V_CLOSE_RAMP) if radarstate.leadOne.present else 0.0
-    k_1 = self.k_close * smoothstep((v0 - lead_xv_1[0,1]) / V_CLOSE_RAMP) if radarstate.leadTwo.present else 0.0
+    vx = []
+    for i, (lead, xv) in enumerate(((radarstate.leadOne, lead_xv_0), (radarstate.leadTwo, lead_xv_1))):
+      if lead.present:
+        v_raw = float(xv[0, 1])
+        if self.v_lead_lp[i] is None:
+          self.v_lead_lp[i] = v_raw
+        else:
+          self.v_lead_lp[i] += self.dt / (CLOSE_V_LP_TAU + self.dt) * (v_raw - self.v_lead_lp[i])
+        vx.append(np.clip(xv[:, 1] + (self.v_lead_lp[i] - v_raw), 0.0, 1e8))
+      else:
+        self.v_lead_lp[i] = None
+        vx.append(xv[:, 1])
+    k_0 = self.k_close * smoothstep((v0 - vx[0][0]) / V_CLOSE_RAMP) if radarstate.leadOne.present else 0.0
+    k_1 = self.k_close * smoothstep((v0 - vx[1][0]) / V_CLOSE_RAMP) if radarstate.leadTwo.present else 0.0
 
     self.yref[:,:] = 0.0
     for i in range(N):
@@ -402,12 +419,12 @@ class LongitudinalMpc:
     self.params[:,4] = t_follow
     self.params[:,5] = LEAD_DANGER_FACTOR
     self.params[:,6] = lead_0_obstacle
-    self.params[:,7] = lead_xv_0[:,1]
+    self.params[:,7] = vx[0]
     self.params[:,8] = k_0
     self.params[:,9] = lead_1_obstacle
-    self.params[:,10] = lead_xv_1[:,1]
+    self.params[:,10] = vx[1]
     self.params[:,11] = k_1
-    extra = [k * smoothstep((v0 - xv[0,1]) / V_CLOSE_RAMP) * (v0**2 - xv[0,1]**2) for k, xv in ((k_0, lead_xv_0), (k_1, lead_xv_1))]
+    extra = [k * smoothstep((v0 - v[0]) / V_CLOSE_RAMP) * (v0**2 - v[0]**2) for k, v in ((k_0, vx[0]), (k_1, vx[1]))]
     self.close_extra = float(x_obstacles[0].min() - min(x_obstacles[0,0] - extra[0], x_obstacles[0,1] - extra[1]))
 
     self.run()
