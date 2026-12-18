@@ -20,13 +20,37 @@ from openpilot.sunnypilot.selfdrive.controls.lib.longitudinal_planner import Lon
 J_CRUISE_VALS = [1.6, 1.2, 0.8, 0.6]
 J_CRUISE_BP = [0., 10.0, 25., 40.]
 A_CRUISE_MIN = -0.5
+# Inster (owner 17 Dec 2026 20:42 / 20:56): the cruise term may brake up to 1.0 m/s^2 as far as the set speed or a limit taken
+# by Speed Limit Assist asks for it; the part beyond A_CRUISE_MIN builds up at most J_CRUISE_EXT (the onset of the
+# known-distance rule, J_IN) and follows the speed error with half the gain (K_CRUISE_EXT), so the deceleration fades to zero
+# as the target speed is reached at no more than 0.5 m/s^3, as today's finish from 0.5 m/s^2 (S-shaped speed curve,
+# exponential end). Up to A_CRUISE_MIN nothing changes.
+A_CRUISE_MIN_SET = -1.0
+J_CRUISE_EXT = 0.8
+K_CRUISE_EXT = 0.5
 CONTROL_N_T_IDX = ModelConstants.T_IDXS[:CONTROL_N]
 
 
-def get_cruise_accel(v_cruise, v_ego, a_cruise_prev, dt):
-  target_accel = np.clip(v_cruise - v_ego, A_CRUISE_MIN, ACCEL_MAX)
+def cruise_accel_min(v_set_or_limit, v_ego, force_decel):
+  """floor of the cruise term: as far beyond A_CRUISE_MIN as the error to the set speed / Speed Limit Assist's target asks
+  (the same law as the term, at most A_CRUISE_MIN_SET), whatever target is the lowest (an SCC Vision / Map target that comes
+  and goes does not switch the floor); a forced deceleration keeps A_CRUISE_MIN (Inster)"""
+  if force_decel:
+    return A_CRUISE_MIN
+  e = v_set_or_limit - v_ego
+  return float(np.clip(A_CRUISE_MIN + K_CRUISE_EXT * (e - A_CRUISE_MIN), A_CRUISE_MIN_SET, A_CRUISE_MIN))
+
+
+def get_cruise_accel(v_cruise, v_ego, a_cruise_prev, dt, a_min=A_CRUISE_MIN):
+  target_accel = v_cruise - v_ego
+  if target_accel < A_CRUISE_MIN:   # beyond today's floor: half the gain (gentle finish)
+    target_accel = A_CRUISE_MIN + K_CRUISE_EXT * (target_accel - A_CRUISE_MIN)
+  target_accel = np.clip(target_accel, a_min, ACCEL_MAX)
   j_cruise = np.interp(v_ego, J_CRUISE_BP, J_CRUISE_VALS)
-  target_accel = float(np.clip(target_accel, a_cruise_prev - j_cruise * dt, a_cruise_prev + j_cruise * dt))
+  a_low = a_cruise_prev - j_cruise * dt
+  if a_low < A_CRUISE_MIN:   # beyond today's floor: gentle onset
+    a_low = max(a_low, min(a_cruise_prev, A_CRUISE_MIN) - J_CRUISE_EXT * dt)
+  target_accel = float(np.clip(target_accel, a_low, a_cruise_prev + j_cruise * dt))
 
   return target_accel
 
@@ -79,7 +103,9 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     prev_accel_constraint = not (reset_state or sm['carState'].standstill)
 
     # Get new v_cruise and a_target from Smart Cruise Control and Speed Limit Assist
+    v_set = v_cruise
     v_cruise, self.output_a_target = LongitudinalPlannerSP.update_targets(self, sm, self.v_desired_filter.x, self.output_a_target, v_cruise)
+    v_set_or_limit = min(v_set, self.sla.output_v_target)   # set speed or Speed Limit Assist's target (Inster 1b floor)
 
     self.mpc.set_weights(prev_accel_constraint, personality=sm['selfdriveState'].personality)
     if self.CP.openpilotLongitudinalControl:
@@ -107,7 +133,8 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     output_a_target_e2e = sm['modelV2'].action.desiredAcceleration
     output_should_stop_e2e = sm['modelV2'].action.shouldStop
 
-    self.a_cruise = get_cruise_accel(v_cruise, v_ego, self.a_cruise, self.dt)
+    a_cruise_min = cruise_accel_min(v_set_or_limit, v_ego, sm['controlsState'].forceDecel)
+    self.a_cruise = get_cruise_accel(v_cruise, v_ego, self.a_cruise, self.dt, a_cruise_min)
     cruise_should_stop = should_stop(v_ego, self.a_cruise)
 
     output_a_target_e2e = self.accel_boost.update(sm, output_a_target_e2e, output_a_target_mpc, self.a_cruise)
