@@ -105,7 +105,8 @@ class ModelsLayout(Widget):
 
     self._blendful_desc = tr("Adds a gentle nudge toward lane center on top of the model's own steering, stronger when lane lines are clear." +
                              " Yields around obstacles. Not available with the Default model. <b>Right line</b> keeps the car to the right of the" +
-                             " lane, following the right line or road edge at the gaps below (never left of the lane center).")
+                             " lane, following the right line or road edge at the gaps below (never left of the lane center). In Right line" +
+                             " the nudge toward lane center is given only where both lane lines are clear.")
     self.blendful_selector = multiple_button_item_sp(tr("Blendful (Alpha)"), self._blendful_desc,
                                                      [tr("Off"), tr("Regular"), tr("Right line")], 0, style.BUTTON_ACTION_WIDTH,
                                                      callback=self._on_blendful_selected, inline=False)

@@ -81,6 +81,14 @@ RESEED_LOOKAHEADS = 2.0  # points beyond 2 L take T_raw every frame (rev 6.4)
 # replaces r_ref 0.042 m/s and the 0.05 m/s car move speed
 MOVE_SPEED = 0.2  # m/s
 CAR_LEFT_HYST = 0.02  # m, hysteresis of 'car left of the centre' for the larger-of rule (rev 6.12, R4-S2)
+# Keep Right build 18 Dec 2026, C2 (owner 18 Dec 01:35, inster-dev results/2026-12-18_keep_right_build): in Right line, Regular Blendful's
+# centring share fades with the WEAKER lane line's confidence (smoothstep 0.3 -> 0.6).  Between two clear lines it is today's; between
+# weak lines, and with one line faint or missing, the model's own path drives where Keep Right is weak (Blendful Off behaviour there).
+# This replaces the 13 Nov 11:23 rule ("where Keep Right hands back, Right line behaves like Regular") for the weak-line case.  While
+# the left blinker fades Keep Right out, Regular's share comes back with the same fade (owner 12 Nov 17:06: the left blinker hands back
+# to upstream centring); the Regular hand-back window (mode Regular) keeps Regular's full share.
+REGULAR_SHARE_LINES_Q = (0.3, 0.6)
+SMOOTH_STAGE_TAU = 0.25  # s, each of the two stages of SmoothFactor (the factor's value and rate stay continuous)
 AUTHORITY_LIMITED_TIME = 2.0  # s: Regular delivered while T_RL is right of the centre this long -> 'authority-limited' (C611-2)
 # measurement-filter rotation lever (B2, rev 6.3): "design" = lever x (scale 1, default); "model_axis" = lever x vEgo / v_x(0)
 ROTATION_SCALES = ("design", "model_axis")
@@ -418,6 +426,28 @@ class Authority:
     if abs(self.a - a_star) < 1e-3 and a_star in (0.0, 1.0):
       self.a = a_star
     return self.a
+
+
+class SmoothFactor:
+  """A factor on a correction, kept smooth in time (smoothness rule, owner 18 Dec 2026 00:32 / 00:36: no step in curvature or in
+  curvature rate).  Two first-order stages in series: a step of the input gives an output that is continuous AND has a continuous rate
+  (it starts with zero rate, peaks, and fades out exponentially).  The first stage may move faster one way than the other (tau_fall when
+  its input is below it, tau_rise when above); the second stage is symmetric, so the output's rate stays continuous when the direction
+  changes.  Seeded from the first input (no transient at a (re)start)."""
+  def __init__(self, tau_fall: float = SMOOTH_STAGE_TAU, tau_rise: float = SMOOTH_STAGE_TAU, tau_out: float = SMOOTH_STAGE_TAU):
+    self.tau_fall, self.tau_rise, self.tau_out = tau_fall, tau_rise, tau_out
+    self.s1: float | None = None
+    self.x = 1.0
+
+  def update(self, u: float, dt: float) -> float:
+    u = float(u)
+    if self.s1 is None:
+      self.s1 = self.x = u
+      return self.x
+    tau1 = self.tau_rise if u > self.s1 else self.tau_fall
+    self.s1 += (u - self.s1) * dt / (dt + tau1)
+    self.x += (self.s1 - self.x) * dt / (dt + self.tau_out)
+    return self.x
 
 
 class Timed:
@@ -931,6 +961,7 @@ class RightLineBlendful:
     self.bend_active = Timed(off_time=1.0)
     self.blink_on = Timed(off_time=1.0, on_time=0.3)
     self.f_blink = 1.0
+    self.f_up = SmoothFactor()  # C2: Regular's share in Right line
     self.width_mem = WidthMemory()
     self.radar = RadarClearance()
     self.restart_lane_tracking()
@@ -1247,7 +1278,11 @@ class RightLineBlendful:
     # review S3 (owner 13 Nov 11:23: where Keep Right hands back, Right line behaves like Regular): the detector gain scales Keep Right's share
     # only, so Regular's share (1 - a) k_up stays Regular's (no right line, blinker, radar health, junction, clearance yield); Right line only,
     # the Regular hand-back window stays Regular's (Q10)
-    k0 = wts.w_rl * k_r * (1.0 if force_regular else g_det) + wts.w_up * k0_up
+    # C2 (owner 18 Dec 01:35): Regular's share fades with the weaker line's confidence; the left blinker's fade brings it back with the same
+    # (smoothstepped) fade, the Regular hand-back window keeps it whole; the factor passes SmoothFactor (continuous value and rate)
+    f_lines = float(ss((min(l_q, r_q) - REGULAR_SHARE_LINES_Q[0]) / (REGULAR_SHARE_LINES_Q[1] - REGULAR_SHARE_LINES_Q[0])))
+    f_up = self.f_up.update(1.0 if force_regular else 1.0 - float(ss(self.f_blink)) * (1.0 - f_lines), dt)
+    k0 = wts.w_rl * k_r * (1.0 if force_regular else g_det) + wts.w_up * k0_up * f_up
     if fading:
       k0 = 0.0
     right_only = bool(q_R > 0.5 and l_q < 0.3)
@@ -1262,7 +1297,7 @@ class RightLineBlendful:
       'away_car': q_y, 'det_offset': self.detector.offset, 'det_usual': self.detector.usual or 0.0, 'det_own': self.detector.y_own,
       'det_away': self.detector.away, 'a_star_q': qa, 'q_strength': q_s, 's_r': s_r, 'w_c': w_c, 'right_only': right_only,
       'curve_accel': abs(model_curvature) * v ** 2, 'yield_active': yield_active or car_trig, 'bound_active': bound_active,
-      'det_strength': f_det, 'det_levels': (det_lower, det_upper), 'det_gain': g_det,
+      'det_strength': f_det, 'det_levels': (det_lower, det_upper), 'det_gain': g_det, 'f_up': f_up,
       'k_rl': k0_rl, 'weights': (wts.w_rl, wts.w_up), 'l_c': profile_length(max(v, 1.0)), 'd': d_rl, 'd_clipped': d_clipped, 'filter_ms': t_filter,
       'filtered': np.concatenate([[np.interp(xq, X_IDXS, f) for xq in (0.0, 0.5 * look, look, 1.5 * look)] for f in filt]),
       'raw': np.concatenate([[np.interp(xq, X_IDXS, r_) for xq in (0.0, 0.5 * look, look, 1.5 * look)] for r_ in raw]),
@@ -1550,6 +1585,7 @@ def fill_log(builder, ctl: BlendfulCorrection, mode: int, v_ego: float) -> None:
   builder.blendfulDetectorStrength = float(lg['det_strength'])
   builder.blendfulDetectorGain = float(lg['det_gain'])
   builder.blendfulRightLineHold = float(lg['line_hold'])  # Keep Right lane limit: the right line's share in the raw limit at the look-ahead
+  builder.blendfulRegularShare = float(lg['f_up'])  # C2: factor on Regular's share in Right line
   builder.blendfulAuthorityLimited = bool(lg['authority_limited'])
   builder.blendfulDeliveredSource = int(lg['delivered'])
   builder.blendfulTargetMinusCentre = float(lg['trl_minus_centre'])

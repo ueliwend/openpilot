@@ -361,17 +361,22 @@ class TestCorrectionLaw:
       # rev 9b: s_R reads the confidence part (5 s low-pass from the first frame's confidence)
       assert abs(res[-1].log['s_r'] - want) < 0.005 and abs(res[-1].log['w_c'] - want) < 1e-9
 
-  def test_left_only_is_regular_upstream(self, monkeypatch):
+  def test_left_only_is_the_model_path_and_regular_in_the_blinker_hand_back(self, monkeypatch):
+    # was test_left_only_is_regular_upstream (owner 13 Nov 11:23: no right line = Regular).  C2 (owner 18 Dec 01:35): Regular's share fades
+    # with the WEAKER line, so with the left line only Right line gives no correction (the model's own path), from the first frame
     k0_up = 0.0021
     rl, res = run_rl([Scene(pl=1.0, pr=0.0)] * 150, k0_up=k0_up)
     assert rl.a == 0.0
-    assert all(r.k0 == k0_up for r in res)
-    # a = 0: exactly upstream's correction (blend law kappa0 = a RL + (1 - a) up), also while the detector factor is below 1 (review S3: the
-    # gain scales Keep Right's share only; 3fedb5476 delivered gain x upstream).  Keep Right lane limit: the lane limits start at their raw
-    # positions, so the fixture's start-up step of the centre limit (which pulled the gain to 0.87) is gone; the factor is forced to 0.5 here
+    assert all(r.k0 == 0.0 for r in res) and res[-1].log['f_up'] == 0.0
+    # the left blinker hands back to upstream centring (owner 12 Nov 17:06), C2 or not: with it held, Regular's share returns with the
+    # blinker fade and ends exactly upstream's correction (blend law kappa0 = a RL + (1 - a) up), also while the detector factor is below 1
+    # (review S3: the gain scales Keep Right's share only); the factor is forced to 0.5 here
     monkeypatch.setattr(br, 'detector_strength', lambda *a: 0.5)
-    rl, res = run_rl([Scene(pl=1.0, pr=0.0)] * 150, k0_up=k0_up)
-    assert all(r.k0 == k0_up for r in res) and min(r.log['det_gain'] for r in res) < 0.9
+    rl, res = run_rl([Scene(pl=1.0, pr=0.0)] * 400, k0_up=k0_up, inputs=RightInputs(left_blinker=True))
+    k = np.array([r.k0 for r in res])
+    assert np.all(np.abs(k[300:] - k0_up) < 1e-12) and min(r.log['det_gain'] for r in res) < 0.9
+    assert np.all(np.diff(k) >= -1e-15)  # comes back monotonically, no step beyond the smooth factor's
+    assert np.max(np.abs(np.diff(np.diff(k)))) < 0.02 * k0_up  # and its rate has no step (two-stage factor)
 
   def test_blend_is_continuous_in_a(self):
     # rev 7: a is a first-order low-pass (tau 1 s) of a*: no step larger than the filter's (plus the 1e-3 end snap), monotone toward a*
@@ -386,7 +391,9 @@ class TestCorrectionLaw:
     # to 2 x 0.8 x dt / (dt + 1 s) per frame (today's event filter: 1 x dt / (dt + 1 s)); still no step, monotone
     a_step_conf = 0.8 / (br.STRENGTH_Q[1] - br.STRENGTH_Q[0]) * DT_MDL / (DT_MDL + br.STRENGTH_TAU_WEAKER) + 1e-3
     assert np.max(np.abs(np.diff(np.concatenate([[a[-1]], a2])))) <= a_step_conf and np.all(np.diff(a2) <= 1e-12)
-    assert a2[-1] == 0.0 and res2[-1].k0 == 0.003
+    # C2 (owner 18 Dec 01:35; was "res2[-1].k0 == 0.003", Regular's correction, owner 13 Nov 11:23): with the right line gone Regular's share
+    # fades too, so the correction ends at the model's own path
+    assert a2[-1] == 0.0 and abs(res2[-1].k0) < 1e-9
 
   @pytest.mark.parametrize("left", [1.0, 0.0])
   def test_continuity_sweep_of_the_right_quality(self, left):
@@ -407,14 +414,19 @@ class TestCorrectionLaw:
     assert 0.0 < res.log['a'] <= 1.0 and res.log['q_R'] > 0.5
 
   def test_a_equals_zero_matches_the_reference_instance_through_the_pipeline(self):
-    ctl, ref = BlendfulCorrection(), Blendful()
-    worst = 0.0
-    for _ in range(200):
-      sc = Scene(v=15.0, center=0.5, k=1 / 150, pr=0.0, lever=True)  # a steady circle: consistent with the car's own motion
-      ctl.update(sc.model_output(), 15.0, True, sc.k, LAT_T, MODE_RIGHT, RightInputs())
-      up = ref.update(sc.model_output(), 15.0, True, sc.k, enabled=True)
-      worst = max(worst, abs(ctl.c - up))
-    assert worst <= 1e-9 and ctl.right.a == 0.0
+    # C2 (owner 18 Dec 01:35): a = 0 with a line missing is the model's own path (was: the reference instance, owner 13 Nov 11:23); a = 0 in
+    # the left blinker's hand-back is still exactly the reference instance once the blinker fade is through
+    for blinker in (False, True):
+      ctl, ref = BlendfulCorrection(), Blendful()
+      worst, ups = 0.0, []
+      for i in range(400):
+        sc = Scene(v=15.0, center=0.5, k=1 / 150, pr=0.0, lever=True)  # a steady circle: consistent with the car's own motion
+        ctl.update(sc.model_output(), 15.0, True, sc.k, LAT_T, MODE_RIGHT, RightInputs(left_blinker=blinker))
+        up = ref.update(sc.model_output(), 15.0, True, sc.k, enabled=True)
+        ups.append(up)
+        if i >= 300:
+          worst = max(worst, abs(ctl.c - (up if blinker else 0.0)))
+      assert worst <= 1e-9 and ctl.right.a == 0.0 and max(abs(u) for u in ups) > 1e-4
 
   def test_target_follows_the_right_line_and_centre_limit(self):
     # wide lane: gap g to the right line; narrow lane: never left of the centre limit (the target equals the centre)
@@ -1217,12 +1229,18 @@ class TestHandBackWindow:
     a, cs, ups = np.array(a), np.array(cs), np.array(ups)
     zero = 250 + int(np.argmax(a[250:] == 0.0))
     assert a[zero] == 0.0
+    # C2 (owner 18 Dec 01:35): with the right line gone Regular's share fades too, so the correction is carried to the model's own path (0),
+    # not to upstream's value (owner 13 Nov 11:23 before); the same shape: exact outside the window, decaying inside it
+    assert abs(ups[-1]) > 1e-4
+    ups = np.zeros_like(ups)
     diff = np.abs(cs - ups)
     after = zero + int(2.0 / DT_MDL) + 1
     # outside the 2 s window the replayed correction equals the reference instance's (upstream sees the same raw lines; a = 0, no yield)
     assert np.max(diff[after:]) <= 1e-9 or np.max(diff[after:]) < 2e-6
     inside = diff[zero:after]
-    assert np.all(np.diff(inside) <= 1e-12)  # decays monotonically inside the window
+    # decays inside the window; C2: the fading Regular share (two-stage factor) times the fading a may flatten for a few frames: no rise
+    # above 1 % of the start value (was: strictly monotone), and down to a fifth by the window's end
+    assert np.max(np.diff(inside)) <= 0.01 * inside[0] and inside[-1] < 0.2 * inside[0]
 
 
 class TestFilterScaleK1:
@@ -1432,15 +1450,19 @@ class TestLogging:
     assert msg.blendfulRadarTowardObjects == rc.toward == 0 and msg.blendfulRadarObjects == 1
     assert abs(msg.blendfulRadarNearestTowardSpeed - rc.nearest_toward) < 1e-6
     fields = custom.BlendfulInster.schema.fields_list
-    assert [f.proto.name for f in fields[-8:]] == ['blendfulDetectorStrength', 'blendfulRadarBoundObjects', 'blendfulRadarTowardObjects',
-                                                   'blendfulRadarNearestTowardSpeed', 'blendfulDetectorGain', 'blendfulRadarClearanceObjects',
-                                                   'blendfulRadarLeadObjects', 'blendfulRightLineHold']
+    names = [f.proto.name for f in fields]
+    i90 = names.index('blendfulDetectorStrength')  # @90-@97 in order; later fields (Keep Right build 18 Dec: @98 ...) follow them
+    assert names[i90:i90 + 8] == ['blendfulDetectorStrength', 'blendfulRadarBoundObjects', 'blendfulRadarTowardObjects',
+                                  'blendfulRadarNearestTowardSpeed', 'blendfulDetectorGain', 'blendfulRadarClearanceObjects',
+                                  'blendfulRadarLeadObjects', 'blendfulRightLineHold']
+    assert names[i90 + 8] == 'blendfulRegularShare' and fields[i90 + 8].proto.ordinal.explicit == 98
+    assert abs(msg.blendfulRegularShare - ctl.result.log['f_up']) < 1e-6  # C2 (@98)
     assert abs(msg.blendfulDetectorGain - ctl.result.log['det_gain']) < 1e-6
     # rev 9 / 9b (@95-@97): the clearance check's object count (the same object: counted), the lead count, the line hold factor
     assert msg.blendfulRadarClearanceObjects == rc.clearance_objects == 1
     assert msg.blendfulRadarLeadObjects == rc.lead_objects == 0
     assert abs(msg.blendfulRightLineHold - ctl.result.log['line_hold']) < 1e-6 and ctl.result.log['line_hold'] == 1.0
-    assert [f.proto.ordinal.explicit for f in fields] == list(range(98))  # field numbers stable, the new ones appended
+    assert [f.proto.ordinal.explicit for f in fields] == list(range(99))  # field numbers stable, the new ones appended (C2: @98)
 
   def test_fill_log_writes_the_episode_and_cue_fields(self):
     from openpilot.cereal import custom

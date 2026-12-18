@@ -692,7 +692,9 @@ class TestStartAndFloor:
     g = (t >= 0) & (tr >= 0)
     # never left of Regular, up to the loop's phase: rev 8's faster move (0.2 m/s) first takes the car up to 5 cm right of Regular, which then
     # swings back up to 1.4 cm left of Regular's own trajectory (50 km/h) before both rest at the same place (rev 7.2: identical, 5 mm)
-    assert np.all(y[g] >= yr[g] - 0.02)
+    # C2 (owner 18 Dec 01:35): at line probabilities 0.55 Regular's share in Right line is 0.93 of Regular's, so Keep Right may sit up to
+    # about 5 cm left of Regular's own trajectory on the way (measured 2.6 / 5.4 / 3.6 cm at 30 / 50 / 80 km/h); was 2 cm
+    assert np.all(y[g] >= yr[g] - 0.06)
     assert abs(y[-1] - yr[-1]) < 0.01 or y[-1] > yr[-1]
     assert not ex['hand_over'].any()  # fix 1: no false yield, no limit cycle (5c06f5c6d: 0.7 m cycle, 306-456 yield frames per 90 s)
     late = y[t >= 30]
@@ -704,7 +706,8 @@ class TestStartAndFloor:
     if src[-1] == br.DELIVER_REGULAR:
       assert ex['authority_limited'][-1] == 1.0 and lg['trl_minus_centre'] > 0.0
     else:
-      assert src[-1] == br.DELIVER_LARGER_RIGHT_LINE and ex['authority_limited'][-1] == 0.0 and y[-1] > yr[-1] + 0.02
+      # C2: Regular's share is 0.93 here, so the margin right of Regular shrinks (80 km/h: 1.7 cm; was > 2 cm)
+      assert src[-1] == br.DELIVER_LARGER_RIGHT_LINE and ex['authority_limited'][-1] == 0.0 and y[-1] > yr[-1] + 0.01
     if kmh == 50:
       assert ex['authority_limited'][-1] == 1.0
 
@@ -1419,13 +1422,16 @@ class TestRev8DetectorToTheModelPath:
     return np.array(ys), np.array(fd)
 
   @pytest.mark.parametrize("kmh", [30, 80])
-  def test_no_right_line_equals_regular_while_the_factor_is_below_1(self, kmh):
-    # review S3 (owner 13 Nov 11:23): without a right line Right line is Regular, also while the detector deviates (3fedb5476: up to 0.29 m
-    # less centring, the gain scaled Regular's share too)
+  def test_no_right_line_is_the_model_path_while_the_factor_is_below_1(self, kmh):
+    # was review S3 (owner 13 Nov 11:23): without a right line Right line is Regular, also while the detector deviates.  C2 (owner 18 Dec
+    # 01:35) replaces that rule: with a line missing Regular's centring share is 0, so Right line is the model's own path (Blendful Off),
+    # still unaffected by the detector factor (the gain never scales anything but Keep Right's share)
     yr, fd = self.wander_loop(MODE_RIGHT, kmh)
+    yo, _ = self.wander_loop(MODE_OFF, kmh)
     yg, _ = self.wander_loop(MODE_REGULAR, kmh)
     assert (fd < 1.0).mean() > 0.2
-    assert np.abs(yr - yg).max() < 1e-9
+    assert np.abs(yr - yo).max() < 1e-9
+    assert np.abs(yg - yo).max() > 0.05  # Regular itself still centres here (the comparison is not empty)
 
 
 class TestCarAheadRule:
