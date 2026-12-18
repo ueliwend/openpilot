@@ -87,15 +87,18 @@ CAR_LEFT_HYST = 0.02  # m, hysteresis of 'car left of the centre' for the larger
 # This replaces the 13 Nov 11:23 rule ("where Keep Right hands back, Right line behaves like Regular") for the weak-line case.  While
 # the left blinker fades Keep Right out, Regular's share comes back with the same fade (owner 12 Nov 17:06: the left blinker hands back
 # to upstream centring); the Regular hand-back window (mode Regular) keeps Regular's full share.
-REGULAR_SHARE_LINES_Q = (0.3, 0.6)
+REGULAR_SHARE_LINES_Q = (0.3, 0.6)  # (-2.0, -1.0) switches C2 off (factor 1 always; the log field stays)
+# A8 (b): an outward switch of the right reference never holds the Keep Right target left of the centre limit (MoveSpeedLimit); False = before
+A8_SWITCH_CAP = True
 SMOOTH_STAGE_TAU = 0.25  # s, each of the two stages of SmoothFactor (the factor's value and rate stay continuous)
 # Keep Right build 18 Dec 2026, B3c (owner 18 Dec 01:35): Keep Right's share gives way continuously to the driver's torque against its
 # delivered correction: factor 1 at or below DRIVER_YIELD_TORQUE[0], 0 at or above [1] (raw carState.steeringTorque; steeringPressed is at
 # 150), smoothstep between, through a two-stage SmoothFactor (falls with 2 x 0.25 s, about 0.5 s; returns after the let-go with
 # DRIVER_YIELD_TAU_RISE in its first stage).  Like the detector's factor it hands the share to the model's own path, not to Regular; no
 # threshold switch, no dwell, no reset.
-DRIVER_YIELD_TORQUE = (30.0, 120.0)
-DRIVER_YIELD_TAU_RISE = SMOOTH_STAGE_TAU  # s, first stage of the return after the let-go
+DRIVER_YIELD_TORQUE = (30.0, 120.0)  # (1e9, 2e9) switches B3c off (factor 1 always; the log field stays)
+DRIVER_YIELD_SIGN_EPS = 1e-4  # 1/m: smooth sign of the correction, k / (|k| + eps), so a correction near 0 does not flip the yield each frame
+DRIVER_YIELD_TAU_RISE = SMOOTH_STAGE_TAU  # s, first stage of the return after the let-go (the fast return, owner 18 Dec 14:05)
 AUTHORITY_LIMITED_TIME = 2.0  # s: Regular delivered while T_RL is right of the centre this long -> 'authority-limited' (C611-2)
 # measurement-filter rotation lever (B2, rev 6.3): "design" = lever x (scale 1, default); "model_axis" = lever x vEgo / v_x(0)
 ROTATION_SCALES = ("design", "model_axis")
@@ -367,20 +370,22 @@ class MoveSpeedLimit:
     if self.g0 is not None:
       xs = X_IDXS + vx0 * dt
       g0 = np.interp(xs, X_IDXS, self.g0)
+      self.u = np.interp(xs, X_IDXS, self.u)
       sw = switch_part
-      if c_ctr is not None:
+      if c_ctr is not None and A8_SWITCH_CAP:
         # A8 (Keep Right build 18 Dec 2026, owner 18 Dec 01:35; trace: inster-dev results/2026-12-18_keep_right_build): an OUTWARD switch
-        # of the right reference (line -> edge, a re-initialisation step) rebases the start only as far as the centre limit (or the limited
-        # target T4 where a safety bound puts it left of the centre).  Before, the whole switch part was rebased so the target held still
-        # while the centre limit moved out with the new reference: the target stayed metres left of the centre (logged to -50 m) and was
-        # approached back at 0.2 m/s only.  Beyond the centre the target now rides out with the reference, at the lane limit's own
-        # outward pace (1.5 s, owner 22 Nov 02:31).  The start at the car (creation) and inward switches are unchanged.
-        room = np.maximum(np.maximum(y_r - c_ctr, g4) - g0, 0.0)
+        # of the right reference (line -> edge, a re-initialisation step) is rebased only as far as it keeps the TARGET gap G0 - U within
+        # the centre gap (or the limited target T4 where a safety bound puts it left of the centre).  Before, the whole switch part was
+        # rebased so the target held still while the centre limit moved out with the new reference: the target stayed metres left of the
+        # centre (logged to -50 m) and was approached back at 0.2 m/s only.  Now the target holds still as before while it is right of the
+        # centre limit, and is carried out with the centre limit (at the lane limit's outward pace, 1.5 s) only where it would fall left of
+        # it; the approach U already made is kept (review round 1 M1: capping G0 alone moved the target right by up to U at once).  The
+        # start at the car (creation) and inward switches are unchanged.
+        room = np.maximum(np.maximum(y_r - c_ctr, g4) - (g0 - self.u), 0.0)
         sw = np.where(switch_part > 0.0, np.minimum(switch_part, room), switch_part)
         self.centre_cap = switch_part - sw
       self.g0 = g0 + sw
       self.a_lim = np.interp(xs, X_IDXS, self.a_lim)
-      self.u = np.interp(xs, X_IDXS, self.u)
     self.created = False
     if reset or self.g0 is None:
       self._start_at_the_car(yr0)
@@ -1310,7 +1315,7 @@ class RightLineBlendful:
     f_up = self.f_up.update(1.0 if force_regular else 1.0 - float(ss(self.f_blink)) * (1.0 - f_lines), dt)
     # B3c (owner 18 Dec 01:35): the driver's torque against Keep Right's correction (k > 0 is right, torque > 0 is left) lets Keep Right's
     # share give way continuously, to the model's own path
-    tq_against = max(float(p.driver_torque) * float(np.sign(self.k_r_prev)), 0.0)
+    tq_against = max(float(p.driver_torque) * self.k_r_prev / (abs(self.k_r_prev) + DRIVER_YIELD_SIGN_EPS), 0.0)
     u_drv = 1.0 - float(ss((tq_against - DRIVER_YIELD_TORQUE[0]) / (DRIVER_YIELD_TORQUE[1] - DRIVER_YIELD_TORQUE[0])))
     g_drv = self.g_drv.update(u_drv, dt)
     self.k_r_prev = k_r

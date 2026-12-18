@@ -1762,6 +1762,44 @@ class TestA8StartNotLeftOfTheCentre:
     for t, c, t4 in self.switch_run(cap=True, t4_off=-0.3):
       assert np.all(t >= t4 - 1e-9) and np.all(t <= t4 + 1e-9)
 
+  @pytest.mark.parametrize("centre_share", [1.0, 0.5])  # the centre limit moves with the whole switch (right source) or half (both lines)
+  @pytest.mark.parametrize("start", [0.0, 0.6])  # the car (the start) at the centre, or 0.6 m right of it
+  def test_after_an_approach_a_switch_never_moves_the_target_faster_than_the_centre(self, centre_share, start):
+    # review round 1 M1: with an approach U already made, an outward switch must not move the target right at once by U: the target holds
+    # still while it is right of the centre limit, and is carried with the centre limit only where it would fall left of it
+    m = MoveSpeedLimit()
+    y_r, c = np.full(br.NX, 1.75), np.full(br.NX, -start)
+    t4 = c + 1.2  # the limits want the target 1.2 m right of the centre
+    t = m.update(y_r, t4, 1.0, np.zeros(br.NX), 15.0, DT_MDL, True, c_ctr=c)
+    for _ in range(int(2.5 / DT_MDL)):  # approach 0.5 m at the move speed
+      t = m.update(y_r, t4, 1.0, np.zeros(br.NX), 15.0, DT_MDL, False, c_ctr=c)
+    assert np.all(m.u > 0.45)
+    t_prev = t.copy()
+    for i in range(int(3.0 / DT_MDL)):  # 2 m line -> edge switch over 1.5 s, all of it switch part
+      sw = np.full(br.NX, 2.0 / 30) if i < 30 else np.zeros(br.NX)
+      y_r, c, t4 = y_r + sw, c + centre_share * sw, t4 + sw
+      t = m.update(y_r, t4, 1.0, sw, 15.0, DT_MDL, False, c_ctr=c)
+      assert np.all(t >= c - 1e-9)  # never left of the centre limit
+      step = t - t_prev
+      assert np.all(step <= np.maximum(centre_share * 2.0 / 30, 0.0) + br.MOVE_SPEED * DT_MDL + 1e-9)  # no faster than the centre + move speed
+      assert np.all(step <= br.MOVE_SPEED * DT_MDL + 1e-9) or np.all(t - c < 0.05)  # beyond the move speed only while riding on the centre
+      t_prev = t.copy()
+
+  def test_inward_switch_unchanged(self):
+    # an inward switch (edge -> line) is rebased as before: the target holds still (the cap acts on outward switch parts only)
+    out = []
+    for cap in (True, False):
+      m = MoveSpeedLimit()
+      y_r, c, t4 = np.full(br.NX, 3.75), np.full(br.NX, 1.0), np.full(br.NX, 2.4)
+      m.update(y_r, t4, 1.0, np.zeros(br.NX), 15.0, DT_MDL, True, c_ctr=c if cap else None)
+      ts = []
+      for i in range(60):
+        sw = np.full(br.NX, -2.0 / 30) if i < 30 else np.zeros(br.NX)
+        y_r, c, t4 = y_r + sw, c + 0.5 * sw, t4 + sw
+        ts.append(m.update(y_r, t4, 1.0, sw, 15.0, DT_MDL, False, c_ctr=c if cap else None).copy())
+      out.append(np.array(ts))
+    assert np.max(np.abs(out[0] - out[1])) == 0.0
+
   def test_no_cap_where_the_target_is_right_of_the_centre(self):
     # nothing changes while the start is right of the centre (the car starts right of the centre; the approach runs at the move speed)
     for cap in (True, False):

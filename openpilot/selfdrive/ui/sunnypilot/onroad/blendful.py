@@ -42,7 +42,9 @@ class BlendfulRenderer:
       if shown:
         # A5 (Keep Right build 18 Dec 2026): in Right line the cyan line is as strong as Keep Right's pull: its effective strength
         # (authority x strength x detector gain x driver yield, 0 in a hand-over to the model's path), continuous, no floor
-        eff = (inster.blendfulAuthority * inster.blendfulStrength * inster.blendfulDetectorGain * inster.blendfulDriverYield
+        # logs of builds before this one have no blendfulDrawnTarget (empty list) and read blendfulDriverYield as 0: count no yield there
+        g_drv = inster.blendfulDriverYield if len(inster.blendfulDrawnTarget) else 1.0
+        eff = (inster.blendfulAuthority * inster.blendfulStrength * inster.blendfulDetectorGain * g_drv
                * (0.0 if inster.blendfulHandOver else 1.0))
         self._trust = eff if right_line else blendful.blendfulTrust
       if self._readout:
