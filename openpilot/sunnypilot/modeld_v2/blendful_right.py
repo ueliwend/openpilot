@@ -97,7 +97,10 @@ SMOOTH_STAGE_TAU = 0.25  # s, each of the two stages of SmoothFactor (the factor
 # DRIVER_YIELD_TAU_RISE in its first stage).  Like the detector's factor it hands the share to the model's own path, not to Regular; no
 # threshold switch, no dwell, no reset.
 DRIVER_YIELD_TORQUE = (30.0, 120.0)  # (1e9, 2e9) switches B3c off (factor 1 always; the log field stays)
-DRIVER_YIELD_SIGN_EPS = 1e-4  # 1/m: smooth sign of the correction, k / (|k| + eps), so a correction near 0 does not flip the yield each frame
+# smooth sign of the correction, k / (|k| + eps), so a correction near 0 does not flip the yield each frame; eps is the curvature amplitude of
+# a 1 cm shift at the frame's speed (6 x 0.01 m / L_c^2), so the torque thresholds hold at every speed for shifts well above 1 cm (review
+# round 2 S1: a fixed 1e-4 1/m was a 22 cm shift at 120 km/h and raised the thresholds there)
+DRIVER_YIELD_SIGN_SHIFT = 0.01  # m
 DRIVER_YIELD_TAU_RISE = SMOOTH_STAGE_TAU  # s, first stage of the return after the let-go (the fast return, owner 18 Dec 14:05)
 AUTHORITY_LIMITED_TIME = 2.0  # s: Regular delivered while T_RL is right of the centre this long -> 'authority-limited' (C611-2)
 # measurement-filter rotation lever (B2, rev 6.3): "design" = lever x (scale 1, default); "model_axis" = lever x vEgo / v_x(0)
@@ -1315,7 +1318,8 @@ class RightLineBlendful:
     f_up = self.f_up.update(1.0 if force_regular else 1.0 - float(ss(self.f_blink)) * (1.0 - f_lines), dt)
     # B3c (owner 18 Dec 01:35): the driver's torque against Keep Right's correction (k > 0 is right, torque > 0 is left) lets Keep Right's
     # share give way continuously, to the model's own path
-    tq_against = max(float(p.driver_torque) * self.k_r_prev / (abs(self.k_r_prev) + DRIVER_YIELD_SIGN_EPS), 0.0)
+    eps_k = 6.0 * DRIVER_YIELD_SIGN_SHIFT / profile_length(max(v, 1.0)) ** 2
+    tq_against = max(float(p.driver_torque) * self.k_r_prev / (abs(self.k_r_prev) + eps_k), 0.0)
     u_drv = 1.0 - float(ss((tq_against - DRIVER_YIELD_TORQUE[0]) / (DRIVER_YIELD_TORQUE[1] - DRIVER_YIELD_TORQUE[0])))
     g_drv = self.g_drv.update(u_drv, dt)
     self.k_r_prev = k_r
