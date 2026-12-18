@@ -12,6 +12,7 @@ from openpilot.common.params import Params
 from openpilot.common.realtime import DT_MDL, Priority, config_realtime_process
 from openpilot.common.swaglog import cloudlog
 from openpilot.common.simple_kalman import KF1D
+from openpilot.selfdrive.controls.lib.inster_lead import InsterLeadSource
 
 from opendbc.car import structs
 from opendbc.car.hyundai.values import HyundaiFlags
@@ -200,6 +201,7 @@ class RadarD:
     self.tracks: dict[int, Track] = {}
     self.kalman_params = KalmanParams(DT_MDL)
     self.lead_prob_filters = [FirstOrderFilter(0.0, 0.2, DT_MDL) for _ in range(2)]
+    self.inster_lead = InsterLeadSource(get_RadarState_from_vision, get_custom_yrel)
 
     self.v_ego = 0.0
     self.v_ego_hist = deque([0.0], maxlen=int(round(delay / DT_MDL))+1)
@@ -257,8 +259,13 @@ class RadarD:
         else:
           self.lead_prob_filters[i].update(lead_prob)
 
-      self.radar_state.leadOne = get_lead(self.v_ego, self.ready, self.tracks, leads_v3[0], model_v_ego, self.lead_prob_filters[0].x,
-                                          self.CP, self.CP_SP, low_speed_override=True)
+      # Inster: radard's match (without the low-speed override), then the lead source of inster_lead.py (S3radn + the owner's
+      # conservative rule S7c + the still-target fix; it applies the low-speed override itself)
+      lead_one = get_lead(self.v_ego, self.ready, self.tracks, leads_v3[0], model_v_ego, self.lead_prob_filters[0].x,
+                          self.CP, self.CP_SP, low_speed_override=False)
+      self.radar_state.leadOne = self.inster_lead.update(lead_one, self.tracks, leads_v3[0], self.v_ego, model_v_ego,
+                                                         self.lead_prob_filters[0].x, self.ready, sm['modelV2'].position,
+                                                         self.CP, self.CP_SP, DT_MDL)
       self.radar_state.leadTwo = get_lead(self.v_ego, self.ready, self.tracks, leads_v3[1], model_v_ego, self.lead_prob_filters[1].x,
                                           self.CP, self.CP_SP, low_speed_override=False)
 
