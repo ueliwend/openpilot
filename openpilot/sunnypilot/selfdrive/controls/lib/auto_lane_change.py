@@ -6,6 +6,9 @@ See the LICENSE.md file in the root directory for more details.
 """
 from openpilot.cereal import log
 
+import numpy as np
+
+from openpilot.common.constants import CV
 from openpilot.common.params import Params
 from openpilot.common.realtime import DT_MDL
 
@@ -34,6 +37,16 @@ AUTO_LANE_CHANGE_TIMER = {
 
 ONE_SECOND_DELAY = -1
 EDGE_DELAY = -2
+# Road-edge block (Inster, option A of results/2026-12-17_lateral_a_exit_lane_change): while the block is set, upstream holds the wait
+# timer at the set time + EDGE_DELAY (nudgeless: EDGE_DELAY), i.e. the change may start 2 s after the block clears whatever the set
+# time. Option A holds it at no less than EDGE_RESTART instead, so after the clear the wait is the set time, never more than upstream's
+# 2 s: 0.5 s mode 0.5 s, 1 s mode 1 s, 2 s and 3 s modes 2 s (as upstream), nudgeless 0.05 s.
+EDGE_RESTART = 0.0
+# Option Av: option A only at speed. At and below EDGE_RESTART_BP[0] the wait after the clear is upstream's (2 s), at and above
+# EDGE_RESTART_BP[1] it is option A's (the set time, at most 2 s), linear in between. 80 km/h is the Swiss limit outside towns, so
+# country-road junctions driven at up to 80 km/h keep upstream's wait; it does not tell a motorway from a faster country road
+# (e.g. 100 km/h in Austria).
+EDGE_RESTART_BP = (80. * CV.KPH_TO_MS, 100. * CV.KPH_TO_MS)
 
 # Blind-spot hold (owner, 21 Nov 2026): a side's blind spot counts as occupied while its lamp (carState.left/rightBlindspot)
 # is on and until BSM_HOLD_TIME after the lamp last went off, counting time before the blinker too. Counted in model frames
@@ -78,6 +91,7 @@ class AutoLaneChangeController:
     self.params = Params()
 
     self.lane_change_wait_timer = 0.0
+    self.v_ego = 0.0  # set by DesireHelper every frame (m/s)
     self.param_read_counter = 0
     self.lane_change_delay = 0.0
 
@@ -122,10 +136,19 @@ class AutoLaneChangeController:
         self.lane_change_wait_timer = self.lane_change_delay + ONE_SECOND_DELAY
 
     if edge_detected and self.lane_change_delay > 0:
-      if self.lane_change_delay == AUTO_LANE_CHANGE_TIMER[AutoLaneChangeMode.NUDGELESS]:
-        self.lane_change_wait_timer = min(self.lane_change_wait_timer, EDGE_DELAY)
-      else:
-        self.lane_change_wait_timer = min(self.lane_change_wait_timer, self.lane_change_delay + EDGE_DELAY)
+      self.lane_change_wait_timer = min(self.lane_change_wait_timer, self.edge_hold())
+
+  def edge_upstream_hold(self) -> float:
+    """upstream's timer value while the road-edge block is set (2 s wait after the clear)"""
+    if self.lane_change_delay == AUTO_LANE_CHANGE_TIMER[AutoLaneChangeMode.NUDGELESS]:
+      return EDGE_DELAY
+    return self.lane_change_delay + EDGE_DELAY
+
+  def edge_hold(self) -> float:
+    """option Av: upstream's wait up to EDGE_RESTART_BP[0], option A's (the set time, never longer than upstream's) from
+    EDGE_RESTART_BP[1], linear in between"""
+    upstream = self.edge_upstream_hold()
+    return float(np.interp(self.v_ego, EDGE_RESTART_BP, (upstream, max(upstream, EDGE_RESTART))))
 
   def update_allowed(self) -> bool:
     # Auto lane change allowed if:

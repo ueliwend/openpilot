@@ -8,8 +8,10 @@ from openpilot.common.parameterized import parameterized
 from openpilot.common.realtime import DT_MDL
 from openpilot.selfdrive.controls.lib.desire_helper import DesireHelper, LaneChangeState, LaneChangeDirection
 from openpilot.sunnypilot.selfdrive.controls.lib.auto_lane_change import AutoLaneChangeController, AutoLaneChangeMode, \
-  AUTO_LANE_CHANGE_TIMER, ONE_SECOND_DELAY, EDGE_DELAY
+  AUTO_LANE_CHANGE_TIMER, ONE_SECOND_DELAY, EDGE_DELAY, EDGE_RESTART_BP
 from openpilot.common.test import OpenpilotTestCase
+
+V_MOTORWAY = 110. / 3.6
 
 AUTO_LANE_CHANGE_TIMER_COMBOS = [
   (AutoLaneChangeMode.NUDGELESS, AUTO_LANE_CHANGE_TIMER[AutoLaneChangeMode.NUDGELESS]),
@@ -28,6 +30,7 @@ class TestAutoLaneChangeController(OpenpilotTestCase):
   def _reset_states(self):
     self.alc.lane_change_bsm_delay = False
     self.alc.lane_change_set_timer = AutoLaneChangeMode.NUDGE
+    self.alc.v_ego = V_MOTORWAY  # Inster option Av: the edge tests run at motorway speed unless they set another
     self.lane_change_wait_timer = 0.0
     self.prev_brake_pressed = False
     self.prev_lane_change = False
@@ -289,3 +292,53 @@ class TestAutoLaneChangeController(OpenpilotTestCase):
     # BSM detected with nudge - should still be blocked
     self.alc.update_lane_change(blindspot_detected=True, edge_detected=False, brake_pressed=False, torque_applied=True)
     assert self.alc.lane_change_blocked
+
+  def _frames_to_allowed_after_edge(self, timer_state, v_ego=V_MOTORWAY):
+    self._reset_states()
+    self.alc.lane_change_set_timer = timer_state
+    self.alc.v_ego = v_ego
+    for _ in range(int(5.0 / DT_MDL)):   # a long edge block: never allowed during it
+      self.alc.update_lane_change(blindspot_detected=False, edge_detected=True, brake_pressed=False)
+      assert not self.alc.auto_lane_change_allowed
+    frames = 0
+    while not self.alc.auto_lane_change_allowed:
+      self.alc.update_lane_change(blindspot_detected=False, edge_detected=False, brake_pressed=False)
+      frames += 1
+      assert frames < 1000
+    return frames
+
+  @parameterized.expand(AUTO_LANE_CHANGE_TIMER_COMBOS)
+  def test_edge_cleared_waits_set_time_at_most_upstream(self, timer_state, timer_delay):
+    """Inster option A: after the edge block clears, the wait is the set time but never longer than upstream's 2 s
+    (0.5 s mode 0.5 s, 1 s mode 1 s, 2 s / 3 s modes 2 s, nudgeless 0.05 s)."""
+    frames = self._frames_to_allowed_after_edge(timer_state)
+    expected_wait = min(timer_delay, abs(EDGE_DELAY)) if timer_state != AutoLaneChangeMode.NUDGELESS else timer_delay
+    expected = int(round(expected_wait / DT_MDL)) + 1   # allowed on the first frame whose timer exceeds the set time
+    assert abs(frames - expected) <= 1, (frames, expected)
+
+  @parameterized.expand(AUTO_LANE_CHANGE_TIMER_COMBOS)
+  def test_edge_wait_low_speed_as_upstream(self, timer_state, timer_delay):
+    """Inster option Av: at and below EDGE_RESTART_BP[0] (80 km/h) the wait after the clear is upstream's: 2 s (nudgeless 2.05 s)."""
+    frames = self._frames_to_allowed_after_edge(timer_state, EDGE_RESTART_BP[0] - 0.5)
+    expected_wait = abs(EDGE_DELAY) + (timer_delay if timer_state == AutoLaneChangeMode.NUDGELESS else 0.)
+    expected = int(round(expected_wait / DT_MDL)) + 1
+    assert abs(frames - expected) <= 1, (frames, expected)
+
+  @parameterized.expand(AUTO_LANE_CHANGE_TIMER_COMBOS)
+  def test_edge_wait_mid_speed_between(self, timer_state, timer_delay):
+    """Inster option Av: half way between the two speed points the wait is half way between upstream's and option A's."""
+    frames = self._frames_to_allowed_after_edge(timer_state, sum(EDGE_RESTART_BP) / 2)
+    up = abs(EDGE_DELAY) + (timer_delay if timer_state == AutoLaneChangeMode.NUDGELESS else 0.)
+    a = min(timer_delay, abs(EDGE_DELAY)) if timer_state != AutoLaneChangeMode.NUDGELESS else timer_delay
+    expected = int(round((up + a) / 2 / DT_MDL)) + 1
+    assert abs(frames - expected) <= 1, (frames, expected)
+
+  def test_desire_helper_passes_speed(self):
+    """Inster option Av: DesireHelper gives the lane-change controller the car's speed every frame."""
+    class CS:
+      vEgo = 25.0
+      leftBlinker = rightBlinker = leftBlindspot = rightBlindspot = brakePressed = steeringPressed = False
+      steeringTorque = 0.0
+    dh = DesireHelper()
+    dh.update(CS(), True, 0.0)
+    assert dh.alc.v_ego == 25.0
