@@ -1,6 +1,7 @@
 """
-Roundabout slowdown (Inster option 1A): about 20 km/h at the give-way line of roundabouts of the built-in list, held
-until the car leaves the ring, with the message "Roundabout: you give way".
+Roundabout slowdown (Inster option 1A): about 16 km/h at the give-way line of roundabouts of the built-in list, then a smooth
+rise to about 20 km/h in the ring, held until the car leaves it, with the message "Roundabout: you give way" (shown, no sound).
+Owner 18 Dec 16:09: braking starts later (about 2/3 of push 1's distance) and is a bit firmer.
 
 The list (approach lines into every ring of the region, from OpenStreetMap; no motorway approaches; segments beside a
 parallel road or motorway flagged) is built offline by inster-dev tools/roundabouts/build_list.py. This module matches
@@ -17,7 +18,7 @@ import zlib
 from array import array
 
 from openpilot.common.constants import CV
-from openpilot.sunnypilot.selfdrive.controls.lib.known_distance_brake import Target, KdSource, A_PLAN, required_decel_fade
+from openpilot.sunnypilot.selfdrive.controls.lib.known_distance_brake import Target, KdSource, required_decel_fade
 
 LIST_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "mapd", "roundabouts", "roundabouts.bin")
 LIST_FORMAT = "inster-roundabouts/2"
@@ -37,7 +38,16 @@ def encode_list(header: dict, lines: list) -> bytes:
   return zlib.compress(b"IRB2" + struct.pack("<I", len(hb)) + hb + lat.tobytes() + lon.tobytes() + flags)
 
 # --- parameters (reasons: DESIGN.md §4) ---
-V_ROUNDABOUT = 20.0 * CV.KPH_TO_MS   # owner 16 Dec 23:10: "about 20 km/h"
+V_LINE = 16.0 * CV.KPH_TO_MS   # at the give-way line (owner 18 Dec 16:09: "lower the end speed to about 16"; was 20)
+V_RING = 20.0 * CV.KPH_TO_MS   # in the ring (owner 18 Dec 16:09: "increase in the roundabout back up to around 20")
+V_ROUNDABOUT = V_LINE          # the speed the approach brakes to
+L_RISE = 25.0           # m past the line over which the ring target rises V_LINE -> V_RING (smootherstep in distance: C2)
+RB_A_PLAN = 0.85        # m/s^2: braking starts when this much is needed (push 1: 0.5; owner 18 Dec 16:09: start at about 2/3 of
+                        # push 1's distance, firmer; inster-dev results/2026-12-18_roundabout_tuning)
+RB_J_IN = 1.0           # m/s^3: onset (push 1: 0.8)
+RB_J_FIN = 0.6          # m/s^3: planned fade to zero at the line (push 1: 0.5)
+D_HOLD = 60.0           # m: within this distance of the line a car at or below V_LINE is held there (the later start left a
+                        # model that had slowed the car early free to accelerate it into the ring: bench, results/2026-12-18_roundabout_tuning)
 VDOP_MAX = 3.0          # fix gate: the modem's VDOP (gpsLocation.verticalAccuracy; qcomgpsd fills no horizontalAccuracy, it is
                         # always 0.0). Above 3: 94 % of the bad fixes with hasFix, ~1 % of the good moving fixes (inster-dev
                         # results/2026-12-17_roundabout_false_slowdowns §5)
@@ -256,6 +266,7 @@ class RoundaboutSlowdown:
     self.lost_n = 0
     self.odo_no_fix = 0.0
     self.ring_odo = 0.0
+    self.ring_v0 = V_LINE      # where the ring's rise starts: the speed at the line, within V_LINE .. V_RING
     self.announced = False
     self.braking = False
 
@@ -352,7 +363,7 @@ class RoundaboutSlowdown:
       return None
 
     if self.state == RbState.ring:
-      return self._ring(fix)
+      return self._ring(fix, v_ego)
 
     if fix is not None:
       if self.state in (RbState.approach, RbState.confirming):
@@ -384,16 +395,18 @@ class RoundaboutSlowdown:
       return None
     if self.distance <= 0.0:
       self.state = RbState.ring
-      return Target(V_ROUNDABOUT, 0.0, KdSource.roundabout, key=("rb", self.entry), hold=True)
-    return Target(V_ROUNDABOUT, self.distance, KdSource.roundabout, key=("rb", self.entry))
+      self.ring_v0 = min(max(v_ego, V_LINE), V_RING)   # a car arriving faster is not braked back to 16 in the ring (review S2)
+      return self._ring_target(v_ego)
+    return Target(V_LINE, self.distance, KdSource.roundabout, key=("rb", self.entry), a_plan=RB_A_PLAN, j_in=RB_J_IN,
+                  j_fin=RB_J_FIN, d_hold=D_HOLD)
 
   # --- helpers ---
   def _braking_due(self, v_ego: float) -> bool:
-    """the slowdown would brake now: A_PLAN (where the rule starts) or more is needed to reach V_ROUNDABOUT at the ring node
+    """the slowdown would brake now: RB_A_PLAN (where the rule starts) or more is needed to reach V_LINE at the ring node
     (the rule's S-shaped need, without its delay and ramp-in terms)"""
     if self.distance <= 0.0:
       return True
-    return v_ego > V_ROUNDABOUT and required_decel_fade(v_ego, V_ROUNDABOUT, self.distance) >= A_PLAN
+    return v_ego > V_LINE and required_decel_fade(v_ego, V_LINE, self.distance, RB_J_FIN) >= RB_A_PLAN
 
   def _is_jump(self, gps, gps_age, v_ego) -> bool:
     if self.state in (RbState.confirming, RbState.approach) and self.entry >= 0:
@@ -463,7 +476,21 @@ class RoundaboutSlowdown:
       err = self.d_fix - self.distance
       self.distance += max(-D_STEP, min(D_STEP, K_CORR * err))
 
-  def _ring(self, fix):
+  def ring_speed(self, s: float, v0: float = V_LINE) -> tuple[float, float]:
+    """-> (target speed, its slope per metre) s metres past the line: v0 (the speed at the line, V_LINE .. V_RING), then a
+    smootherstep rise to V_RING over L_RISE"""
+    x = min(max(s / L_RISE, 0.0), 1.0)
+    return v0 + (V_RING - v0) * x * x * x * (10.0 + x * (6.0 * x - 15.0)), \
+      (V_RING - v0) / L_RISE * 30.0 * x * x * (1.0 - x) * (1.0 - x)
+
+  def _ring_target(self, v_ego: float) -> Target:
+    """the ring: the target speed rises with the distance driven past the line (known only here, in the ring state); its
+    feed-forward is that rise at the car's speed, so the speed follows it without lag (a lead or the model's lower request
+    still wins: the rule is one candidate of the planner's min())"""
+    v_t, dv_ds = self.ring_speed(max(0.0, -self.distance), self.ring_v0)
+    return Target(v_t, 0.0, KdSource.roundabout, key=("rb", self.entry), hold=True, a_ff=dv_ds * max(0.0, v_ego))
+
+  def _ring(self, fix, v_ego):
     lat, lon, radius = self.list.ring(self.ring)
     self.ring_odo = -self.distance
     if fix is not None:
@@ -474,4 +501,4 @@ class RoundaboutSlowdown:
     if self.ring_odo > 2 * math.pi * radius + RING_EXTRA:
       self._end(RbEnd.ringLeft)
       return None
-    return Target(V_ROUNDABOUT, 0.0, KdSource.roundabout, key=("rb", self.entry), hold=True)
+    return self._ring_target(v_ego)

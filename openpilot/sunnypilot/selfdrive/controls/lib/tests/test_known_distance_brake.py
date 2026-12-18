@@ -6,7 +6,7 @@ import pytest
 
 from openpilot.common.constants import CV
 from openpilot.sunnypilot.selfdrive.controls.lib.known_distance_brake import KnownDistanceBrake, Target, KdSource, \
-  A_PLAN, A_COMF, A_LATE, J_IN, J_LATE, J_OUT, J_FIN, predict, required_decel, required_decel_fade, fade_distance
+  A_PLAN, A_COMF, A_LATE, J_IN, J_LATE, J_OUT, J_FIN, SNAP, SNAP_LATE, A_HOLD_LOW, predict, required_decel, required_decel_fade, fade_distance
 
 DT = 0.05
 DELAY = 0.5
@@ -79,7 +79,7 @@ def test_onset_distance_matches_calc():
   tr = simulate(v0, 900.0)
   i = next(k for k, a in enumerate(tr["a_plan"]) if a < -1e-3)
   d_on = tr["d"][i]
-  d_calc = (v0 ** 2 - V_T ** 2) / (2 * A_PLAN) + v0 * (DELAY + A_PLAN / (2 * J_IN))
+  d_calc = (v0 ** 2 - V_T ** 2) / (2 * A_PLAN) + v0 * (DELAY + A_PLAN / (2 * J_IN) + J_IN / (2 * SNAP))   # S-shaped ramp-in (C2)
   assert abs(d_on - d_calc) < v0 * 2 * DT + 2.0
 
 
@@ -199,7 +199,7 @@ def test_hold_below_target_never_pushes_much():
   kd = KnownDistanceBrake(DELAY, DT)
   for _ in range(100):
     kd.update([Target(V_T, 0.0, KdSource.roundabout, key=("rb", 0), hold=True)], 2.0, kd.a_out, 1.0, True)
-  assert 0.0 < kd.a_out <= 0.5 + EPS
+  assert 0.0 < kd.a_out <= 0.5 + 0.5 * (1 - 2.0 / V_T) + EPS   # the speed law's limit at 2 m/s (review round 1, S4)
 
 
 def test_formulas():
@@ -268,3 +268,58 @@ def test_late_target_keeps_the_strong_braking():
   tr = simulate(50 * CV.KPH_TO_MS, 60.0)
   assert min(tr["a_plan"]) <= -A_COMF
   assert v_at_point(tr) * 3.6 <= 30.0
+
+
+@pytest.mark.parametrize("case", ["late", "flicker", "normal"])
+def test_output_is_c2(case):
+  """C2 (owner 18 Dec 00:36): while the rule's braking is applied, the jerk changes at most SNAP per second, also where the
+  late latch ends (cap 1.5 -> 1.2), where the output reaches its cap and where the cap flips"""
+  v0 = 60 * CV.KPH_TO_MS
+  if case == "late":
+    tr = simulate(v0, (v0 ** 2 - V_T ** 2) / (2 * 1.4) + v0 * 1.0)
+    assert any(tr["late"]) and min(tr["a_plan"]) < -A_COMF
+  elif case == "flicker":
+    tr = simulate(v0, 300.0, caps=lambda t: 0.5 if int(t) % 2 else A_COMF)
+  else:
+    tr = simulate(v0, 900.0)
+  a = tr["a_plan"]
+  j = jerks(tr)
+  steps = [abs(j[i + 1] - j[i]) for i in range(len(j) - 1) if max(a[i:i + 3]) < -1e-3]
+  late = [abs(j[i + 1] - j[i]) for i in range(len(j) - 1) if max(a[i:i + 3]) < -1e-3 and any(tr["late"][i:i + 3])]
+  normal = [abs(j[i + 1] - j[i]) for i in range(len(j) - 1) if max(a[i:i + 3]) < -1e-3 and not any(tr["late"][i:i + 3])]
+  assert max(steps) <= SNAP_LATE * DT + 0.05, max(steps)        # late: the faster snap (review round 1, M1)
+  assert not normal or max(normal) <= SNAP * DT + 1e-3, max(normal)
+  if case != "late":
+    assert not late
+
+
+def test_slow_car_is_held_near_the_point_when_d_hold_is_set():
+  """a car already below the target (e.g. the model braked early) is not accelerated past it towards the point once within
+  d_hold: the speed law holds it (bench 18 Dec: a model asking +1.1 m/s^2 in the last 10 m); without d_hold nothing changes"""
+  for d_hold, expect_active in ((60.0, True), (0.0, False)):
+    kd = KnownDistanceBrake(DELAY, DT)
+    v = 12.0 / 3.6
+    for k in range(int(5.0 / DT)):                  # from 65 m: switched on near 60 m, then glides down from the plan's +1.0
+      kd.update([Target(V_T, 65.0 - v * DT * k, KdSource.roundabout, key=("rb", 0), d_hold=d_hold)], v, 1.0, 1.0, True)
+    assert kd.has_candidate == expect_active
+    if expect_active:
+      assert kd.a_out <= 0.5 + 0.5 * (1 - v / V_T) + EPS   # at most the speed law's limit at this speed (0.5 at V_T, 1.0 at 0)
+
+
+def test_late_braking_reaches_the_late_cap_quickly():
+  """review round 1, M1: a late target (60 km/h, about 1.4 m/s^2 needed) reaches the late cap within about 1.3 s of the start of
+  braking (the smoothing's faster snap while late), and the speed at the point stays as with a pure jerk limit (within 1 km/h)"""
+  v0 = 60 * CV.KPH_TO_MS
+  tr = simulate(v0, (v0 ** 2 - V_T ** 2) / (2 * 1.4) + v0 * 1.0)
+  i0 = next(k for k, a in enumerate(tr["a_plan"]) if a < -1e-3)
+  i1 = next(k for k, a in enumerate(tr["a_plan"]) if a < -A_LATE + 0.02)
+  assert (i1 - i0) * DT <= 1.3
+  assert v_at_point(tr) * 3.6 <= V_T * 3.6 + 3.0
+
+
+def test_launch_near_the_point_is_not_held_at_half_a_metre():
+  """review round 1, S4: from standstill the speed law allows up to A_HOLD_LOW (1.0), at the target speed A_HOLD_MAX (0.5)"""
+  kd = KnownDistanceBrake(DELAY, DT)
+  for _ in range(int(4.0 / DT)):
+    kd.update([Target(V_T, 40.0, KdSource.roundabout, key=("rb", 0), d_hold=60.0)], 0.0, 1.5, 1.5, True)
+  assert kd.has_candidate and 0.85 <= kd.a_out <= A_HOLD_LOW + EPS   # (the predicted speed after the delay is a little above 0)

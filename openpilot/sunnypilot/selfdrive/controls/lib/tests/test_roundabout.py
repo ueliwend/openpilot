@@ -5,9 +5,10 @@ from types import SimpleNamespace
 
 import pytest
 
-from openpilot.sunnypilot.selfdrive.controls.lib.known_distance_brake import KnownDistanceBrake, J_IN, J_LATE, J_OUT, A_COMF
+from openpilot.sunnypilot.selfdrive.controls.lib.known_distance_brake import KnownDistanceBrake, J_LATE, J_OUT, A_COMF, SNAP, \
+  A_HOLD_MAX
 from openpilot.sunnypilot.selfdrive.controls.lib.roundabout import RoundaboutList, RoundaboutSlowdown, RbState, RbEnd, \
-  V_ROUNDABOUT, ODO_MAX, GPS_FIX_LATENCY, VDOP_MAX, encode_list
+  V_ROUNDABOUT, ODO_MAX, GPS_FIX_LATENCY, VDOP_MAX, encode_list, V_LINE, V_RING, L_RISE, RB_J_IN
 
 DT = 0.05
 FIX_EVERY = 20         # 1 Hz fixes at 20 Hz planner cycles
@@ -204,10 +205,10 @@ def test_gas_held_through_the_braking_point_overrides(tmp_path):
   no hard braking after a late release, no message while the gas is held"""
   rb = RoundaboutSlowdown(DT, make_list(tmp_path))
   d = Drive(rb, -400.0, 14.0, with_rule=True)
-  tr = d.run(18.0, gas=True)                      # 252 m driven: about 136 m left, ~0.64 m/s^2 needed (braking due from ~175 m)
+  tr = d.run(22.0, gas=True)                      # 308 m driven: about 80 m left, ~1.2 m/s^2 needed (braking due from ~107 m)
   assert rb.state == RbState.overridden and rb.end_reason == RbEnd.gas
   assert not any(x[3] for x in d.trace)           # no message while the gas was held
-  tr = d.run(6.0, gas=False)                      # released 100 m out: no target, no braking
+  tr = d.run(5.0, gas=False)                      # released 80 m out: no target, no braking
   assert all(x[2] is None and x[5] == 0.0 and not x[3] for x in tr) and rb.state == RbState.overridden
 
 
@@ -324,17 +325,19 @@ def test_disabled_setting(tmp_path):
 @pytest.mark.parametrize("v_kph,latency", [(50, 0.3), (60, 0.6), (80, 0.3), (40, 1.0)])
 def test_closed_loop_1hz_fixes_smooth_and_on_target(tmp_path, v_kph, latency):
   """1 Hz fixes with latency, distance carried by wheel speed: no saw-tooth (jerk within the limits), no late flips,
-  about 20 km/h at the line, ring held"""
+  about 16 km/h at the line, ring held; C2: the jerk changes at most SNAP per second"""
   rb = RoundaboutSlowdown(DT, make_list(tmp_path))
   d = Drive(rb, -812.0 + 2.0, v_kph / 3.6, latency=latency, with_rule=True)
   tr = d.run(90.0)
   a = [x[5] for x in tr]
   j = [(b - c) / DT for c, b in zip(a, a[1:])]
   assert min(j) >= -J_LATE - EPS and max(j) <= J_OUT + EPS
-  assert min(j) >= -J_IN - EPS                                 # never late here
+  assert min(j) >= -RB_J_IN - EPS                              # never late here
+  # no step in jerk (C2) while the rule's braking is applied (the harness's min() with 0 makes a kink where it crosses 0)
+  assert max(abs(j[i + 1] - j[i]) for i in range(len(j) - 1) if max(a[i:i + 3]) < 0.0) <= SNAP * DT + 1e-3
   assert min(a) >= -A_COMF - EPS
   v_line = next(x[1] for x in tr if -x[0] - RADIUS <= 0.0) * 3.6
-  assert 17.5 <= v_line <= 22.0, v_line
+  assert 14.0 <= v_line <= 18.0, v_line
   assert sum(1 for x in tr if x[3]) == 1                      # one message
 
 
@@ -367,3 +370,69 @@ def test_flag2_blocks_only_new_matches(tmp_path):
   tr = d.run(35.0, braking=True)
   assert rb.state in (RbState.approach, RbState.ring) or any(x[6] == RbState.ring for x in tr)
   assert not any(x[4] for x in tr)                    # no "slowdown ended" before the ring
+
+
+def test_ring_speed_rises_c2_from_line_to_ring_speed(tmp_path):
+  """owner 18 Dec 16:09: about 16 km/h at the line, then back up to about 20 in the ring: a smootherstep in distance (C2)"""
+  rb = RoundaboutSlowdown(DT, make_list(tmp_path))
+  assert rb.ring_speed(0.0) == (pytest.approx(V_LINE), 0.0) and rb.ring_speed(-5.0)[0] == pytest.approx(V_LINE)
+  assert rb.ring_speed(L_RISE)[0] == pytest.approx(V_RING) and rb.ring_speed(2 * L_RISE) == (pytest.approx(V_RING), 0.0)
+  s = [L_RISE * k / 1000 for k in range(1001)]
+  v = [rb.ring_speed(x)[0] for x in s]
+  g = [rb.ring_speed(x)[1] for x in s]
+  assert all(b >= a for a, b in zip(v, v[1:]))
+  assert max(g) == pytest.approx(1.875 * (V_RING - V_LINE) / L_RISE, rel=1e-3)
+  assert g[0] == 0.0 and g[-1] == pytest.approx(0.0, abs=1e-9)    # slope 0 at both ends: no step in acceleration
+
+
+def test_ring_rise_closed_loop_c2_and_a_lower_request_wins(tmp_path):
+  """in the ring the rule lets the car rise from 16 to about 20 km/h without a step in acceleration or jerk; the planner's
+  other candidates (a lead, the model) still win where they are lower"""
+  rb = RoundaboutSlowdown(DT, make_list(tmp_path))
+  kd = KnownDistanceBrake(0.5, DT)
+  rb.ring, rb.entry = 0, 0
+  for others in (1.0, 0.1):
+    kd.reset()
+    v, s, a_prev, buf, out = V_LINE, 0.0, 0.0, [0.0] * 10, []
+    for _ in range(int(12.0 / DT)):
+      rb.distance = -s
+      tgt = rb._ring_target(v)
+      kd.update([tgt], v, a_prev, others, True)
+      a = min(others, kd.a_out) if kd.has_candidate else others
+      out.append((s, v, a))
+      buf.append(a)
+      v = max(0.0, v + buf.pop(0) * DT)
+      s += v * DT
+      a_prev = a
+    acc = [x[2] for x in out]
+    j = [(b - c) / DT for c, b in zip(acc, acc[1:])]
+    assert max(acc) <= A_HOLD_MAX + EPS
+    if others >= A_HOLD_MAX:
+      assert max(abs(k - i) for i, k in zip(j, j[1:])) <= SNAP * DT + 1e-3     # C2 while the rule rules
+      v_end = out[-1][1]
+      assert abs(v_end - V_RING) <= 0.5 / 3.6, v_end * 3.6                     # about 20 km/h after the rise
+      assert out[-1][0] < L_RISE + 50.0
+    else:
+      assert max(acc) <= others + EPS                                         # the lower request wins
+
+
+def test_ring_rise_starts_from_a_faster_arrival(tmp_path):
+  """review round 1, S2: a car arriving at the line faster than 16 km/h (e.g. 19) is not braked back to 16 in the ring: the rise
+  starts from its arrival speed"""
+  rb = RoundaboutSlowdown(DT, make_list(tmp_path))
+  v0 = 19.0 / 3.6
+  assert rb.ring_speed(0.0, v0)[0] == pytest.approx(v0) and rb.ring_speed(L_RISE, v0)[0] == pytest.approx(V_RING)
+  assert all(rb.ring_speed(s, v0)[0] >= v0 - 1e-9 for s in range(0, 40))
+  kd = KnownDistanceBrake(0.5, DT)
+  rb.ring, rb.entry, rb.ring_v0 = 0, 0, v0
+  v, s, buf = v0, 0.0, [0.0] * 10
+  vs = []
+  for _ in range(int(10.0 / DT)):
+    rb.distance = -s
+    kd.update([rb._ring_target(v)], v, buf[-1], 1.0, True)
+    a = min(1.0, kd.a_out) if kd.has_candidate else 1.0
+    buf.append(a)
+    v = max(0.0, v + buf.pop(0) * DT)
+    s += v * DT
+    vs.append(v)
+  assert min(vs) >= v0 - 0.3 / 3.6 and abs(vs[-1] - V_RING) <= 0.5 / 3.6   # no braking back towards 16, then about 20

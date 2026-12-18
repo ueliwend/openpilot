@@ -249,16 +249,18 @@ EVENTS_SP: dict[int, dict[str, Alert | AlertCallbackType]] = {
       Priority.LOW, VisualAlert.none, AudibleAlert.prompt, 0.1),
   },
 
-  # Inster: roundabout slowdown (option 1A): once per roundabout; the car does not give way by itself
+  # Inster: roundabout slowdown (option 1A): once per roundabout; the car does not give way by itself. Advisory: shown, no
+  # sound (owner 18 Dec 16:09: "no audible warning for this kind of thing please!")
   EventNameSP.roundaboutGiveWay: {
     ET.WARNING: Alert(
       "Roundabout: you give way",
       "Slowing for the roundabout",
       AlertStatus.userPrompt, AlertSize.mid,
-      Priority.MID, VisualAlert.none, AudibleAlert.prompt, 4.),
+      Priority.MID, VisualAlert.none, AudibleAlert.none, 4.),
   },
 
-  # Inster: an announced roundabout slowdown ends without the driver (position lost, jump, motorway beside the road)
+  # Inster: an announced roundabout slowdown ends without the driver (position lost, jump, motorway beside the road). Keeps
+  # its sound: the car no longer slows for a roundabout the driver was told it would, so the driver may have to brake at once
   EventNameSP.roundaboutSlowdownEnded: {
     ET.WARNING: Alert(
       "Roundabout slowdown ended",

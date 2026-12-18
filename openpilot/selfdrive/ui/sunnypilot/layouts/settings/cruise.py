@@ -61,7 +61,7 @@ class CruiseLayout(Widget):
 
     self.roundabout_toggle = toggle_item_sp(
       title=tr("Roundabout Slowdown"),
-      description=tr("Slows to about 20 km/h before roundabouts of the built-in map (Switzerland, Austria; OpenStreetMap) and holds that speed in the ring, with the message \"Roundabout: you give way\". You must still give way: the car does not look for traffic in the ring. Pressing the gas ends it for that roundabout (a press held from before it came into range: once braking would begin). Needs a good GPS position: without the message nothing is known about the roundabout, so brake yourself."),
+      description=tr("Slows to about 16 km/h at the give-way line of roundabouts of the built-in map (Switzerland, Austria; OpenStreetMap), then lets the speed rise to about 20 km/h in the ring and holds it there, with the message \"Roundabout: you give way\" (shown, no sound). You must still give way: the car does not look for traffic in the ring. Pressing the gas ends it for that roundabout (a press held from before it came into range: once braking would begin). Needs a good GPS position: without the message nothing is known about the roundabout, so brake yourself."),
       param="RoundaboutSlowdown")
 
     self.accel_boost_toggle = toggle_item_sp(
