@@ -1858,13 +1858,13 @@ class TestC2ModeSwitch:
   clear lines Regular's correction carries on as on 71bc931d3; with a line missing it fades without a step (before the fix: taken out
   within 0.2 s at the final limiter's rate, also between clear lines, and back only after about 1.4 s)."""
   @staticmethod
-  def switch_run(pr, frames=160, switch=100):
+  def switch_run(pr, frames=160, switch=100, modes=(MODE_REGULAR, MODE_RIGHT)):
     ctl = BlendfulCorrection()
     out = []
     for i in range(frames):
       sc = Scene(v=15.0, center=0.5, k=1 / 150, pr=pr, lever=True)
       # no radar data: Keep Right's own share a stays 0, so the delivered correction is Regular's share alone (C2 isolated)
-      ctl.update(sc.model_output(), 15.0, True, sc.k, LAT_T, MODE_REGULAR if i < switch else MODE_RIGHT, br.RightInputs())
+      ctl.update(sc.model_output(), 15.0, True, sc.k, LAT_T, modes[0] if i < switch else modes[1], br.RightInputs())
       out.append((ctl.c, ctl.k_up, ctl.right.a))
     return np.array(out)
 
@@ -1882,6 +1882,31 @@ class TestC2ModeSwitch:
     # the rate builds up over frames (two-stage factor; before the fix the rate stepped to the limiter's in one frame: ratio about 1)
     assert np.max(np.abs(np.diff(dc[98:]))) < 0.6 * np.max(np.abs(dc[99:]))
     assert abs(o[-1, 0] - (0.0 if pr == 0.0 else 0.5) * o[-1, 1]) < 0.02 * abs(o[-1, 1])  # ends at C2's value
+
+  def test_after_a_lane_change_between_clear_lines_regulars_share_stays(self):
+    # review_finish S1 / N6: after a lane change (active false for 1 s) the instance restarts its own lane tracking and line filter from 0;
+    # C2 reads Regular's filter, so between clear lines Regular's share stays whole (commit 7: it dipped to about 0.6 after every one)
+    ctl = BlendfulCorrection()
+    f_up = []
+    for i in range(200):
+      sc = Scene(v=15.0, center=0.5, k=1 / 150, pr=0.9, lever=True)
+      ctl.update(sc.model_output(), 15.0, not (100 <= i < 120), sc.k, LAT_T, MODE_RIGHT, br.RightInputs())
+      f_up.append(ctl.result.log.get('f_up', np.nan) if ctl.result.log else np.nan)
+    f_up = np.array(f_up)
+    assert np.nanmin(f_up[80:100]) > 0.99 and np.nanmin(f_up[120:]) > 0.95
+
+  @pytest.mark.parametrize("pr", [0.0, 0.45])
+  def test_back_to_regular_restores_regulars_share_without_a_step(self, pr):
+    # the mirror (review_finish M1): Right line -> Regular with a weak or missing line and a = 0; before the fix the idle instance gave
+    # Regular's whole correction in the switch frame (a one-frame step of the target, carried by the final limiter with a rate step)
+    o = self.switch_run(pr, frames=260, modes=(MODE_RIGHT, MODE_REGULAR))
+    dc = np.diff(o[:, 0])
+    assert np.all(o[:, 2] == 0.0) and o[99, 0] < (0.6 if pr else 0.01) * o[99, 1]  # C2 had taken Regular's share down before the switch
+    # the share returns through the two-stage factor; where that is faster than the final limiter's build rate (0.5 m/s^3) the limiter
+    # holds it, as for any build of Regular's correction; the rate builds up over frames (before the fix: the limiter's rate in one frame)
+    assert np.max(np.abs(dc[99:])) <= br.BUILD * DT_MDL / 15.0 ** 2 + 1e-12
+    assert abs(dc[99]) < 0.5 * np.max(np.abs(dc[99:])) and np.max(np.abs(np.diff(dc[98:]))) < 0.6 * np.max(np.abs(dc[99:]))
+    assert np.max(np.abs(o[-20:, 0] - o[-20:, 1])) < 1e-9  # back to Regular's own correction
 
 
 class TestSwitchConstantsGiveTodaysBehaviour:

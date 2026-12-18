@@ -88,6 +88,7 @@ CAR_LEFT_HYST = 0.02  # m, hysteresis of 'car left of the centre' for the larger
 # the left blinker fades Keep Right out, Regular's share comes back with the same fade (owner 12 Nov 17:06: the left blinker hands back
 # to upstream centring); the Regular hand-back window (mode Regular) keeps Regular's full share.
 REGULAR_SHARE_LINES_Q = (0.3, 0.6)  # (-2.0, -1.0) switches C2 off (factor 1 always; the log field stays)
+C2_BACK_DONE = 1e-6  # in Regular the instance runs until C2's factor is within this of 1 (then Regular's own correction, no visible step)
 # A8 (b): an outward switch of the right reference never holds the Keep Right target left of the centre limit (MoveSpeedLimit); False = before
 A8_SWITCH_CAP = True
 SMOOTH_STAGE_TAU = 0.25  # s, each of the two stages of SmoothFactor (the factor's value and rate stay continuous)
@@ -1495,7 +1496,10 @@ class BlendfulCorrection:
     # the right-line instance runs in Right line, and in Regular while its share a is still handed back or its yield phase still runs, so
     # the yield cap acts in the hand-back window for as long as the yield lasts (B2); rev 8: also while its hand-over holds (before rev 8
     # the detector's no-growth phase, which lasted at least as long as the latch, kept it running)
-    right_runs = mode == MODE_RIGHT or (mode == MODE_REGULAR and (self.right.a > 0.0 or self.right.yields.phase or self.hand_over))
+    # C2 (push 3, review_finish M1): also until C2's factor has glided back to Regular's whole share, so a Right line -> Regular switch
+    # with a weak line and a = 0 does not step Regular's share back to 1 in one frame
+    right_runs = mode == MODE_RIGHT or (mode == MODE_REGULAR and (self.right.a > 0.0 or self.right.yields.phase or self.hand_over or
+                                                                 self.right.f_up.x < 1.0 - C2_BACK_DONE))
     if right_runs:
       valid = finite_model_inputs(mo, v_ego, model_curvature, lat_action_t, p.gap_low, p.gap_high, p.c_set, p.c_applied, p.frame_dt)
     else:
