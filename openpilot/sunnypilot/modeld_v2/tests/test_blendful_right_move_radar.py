@@ -1731,3 +1731,44 @@ class TestCarAheadRule:
       TestRadarClearanceUnit().step(rcl, [(1, 8.0, -0.2, -2.0)], y_ref=np.full(br.NX, 1.75))
     TestRadarClearanceUnit().step(rcl, [(1, 12.0, -0.2, -2.0)], y_ref=np.full(br.NX, 1.75))  # the slot jumps: remembered
     assert rcl.ghosts and rcl.ghosts[0].ttc_on and rcl.ghosts[0].close_on
+
+
+class TestA8StartNotLeftOfTheCentre:
+  """A8 (Keep Right build 18 Dec 2026; trace inster-dev results/2026-12-18_keep_right_build): an outward switch of the right reference rebases
+  the move limiter's start so the target holds still, while the centre limit moves out with the new reference.  An outward switch is now
+  rebased only as far as the centre limit (or the limited target where a safety bound puts it left of the centre); beyond, the target rides
+  out with the reference.  The start at the car and inward switches are unchanged."""
+  @staticmethod
+  def switch_run(cap, t4_off=0.5, n=60):
+    m = MoveSpeedLimit()
+    y_r, c = np.full(br.NX, 1.75), np.zeros(br.NX)
+    t4 = c + t4_off
+    m.update(y_r, t4, 1.0, np.zeros(br.NX), 15.0, DT_MDL, True, c_ctr=c if cap else None)
+    out = []
+    for i in range(n):
+      sw = np.full(br.NX, 3.0 / 40) if i < 40 else np.zeros(br.NX)  # 3 m line -> edge switch over 2 s, all of it switch part
+      y_r, c, t4 = y_r + sw, c + sw, t4 + sw
+      out.append((m.update(y_r, t4, 1.0, sw, 15.0, DT_MDL, False, c_ctr=c if cap else None), c.copy(), t4.copy()))
+    return out
+
+  def test_switch_rebase_keeps_the_target_right_of_the_centre(self):
+    for t, c, t4 in self.switch_run(cap=True):
+      assert np.all(t >= np.minimum(c, t4) - 1e-9) and np.all(t <= t4 + 1e-9)
+    t, c, _ = self.switch_run(cap=False)[-1]  # 71bc931d3: the held target ends metres left of the centre
+    assert np.all(t - c < -2.0)
+
+  def test_a_bound_left_of_the_centre_is_kept(self):
+    # a safety bound puts the limited target 0.3 m left of the centre: the target may go there (and only there)
+    for t, c, t4 in self.switch_run(cap=True, t4_off=-0.3):
+      assert np.all(t >= t4 - 1e-9) and np.all(t <= t4 + 1e-9)
+
+  def test_no_cap_where_the_target_is_right_of_the_centre(self):
+    # nothing changes while the start is right of the centre (the car starts right of the centre; the approach runs at the move speed)
+    for cap in (True, False):
+      m = MoveSpeedLimit()
+      y_r, c, t4 = np.full(br.NX, 1.75), np.zeros(br.NX), np.full(br.NX, 0.6)
+      ts = [m.update(y_r, t4, 1.0, np.zeros(br.NX), 15.0, DT_MDL, i == 0, c_ctr=c if cap else None).copy() for i in range(40)]
+      if cap:
+        ref = ts
+      else:
+        assert np.max(np.abs(np.array(ts) - np.array(ref))) == 0.0

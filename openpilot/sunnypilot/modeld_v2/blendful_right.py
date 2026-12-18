@@ -345,23 +345,39 @@ class MoveSpeedLimit:
     self.limiting = False
     self.u = np.zeros(NX)  # rev 6.15: unweighted approach U = G0 - G >= 0
     self.created = True  # rev 6.15: the first update after creation (start, lane-tracking restart) is a logged reset
+    self.centre_cap = np.zeros(NX)  # A8: how far the centre-limit cap moved the start this frame, m
 
   def _start_at_the_car(self, yr0: float):
     self.g0 = np.full(NX, yr0)
     self.a_lim = np.zeros(NX)
     self.u = np.zeros(NX)
 
-  def update(self, y_r: np.ndarray, t4: np.ndarray, w: float, switch_part: np.ndarray, vx0: float, dt: float, reset: bool) -> np.ndarray:
+  def update(self, y_r: np.ndarray, t4: np.ndarray, w: float, switch_part: np.ndarray, vx0: float, dt: float, reset: bool,
+             c_ctr: np.ndarray | None = None) -> np.ndarray:
     yr0 = float(y_r[0])
+    g4 = y_r - t4
+    self.centre_cap = np.zeros(NX)
     if self.g0 is not None:
       xs = X_IDXS + vx0 * dt
-      self.g0 = np.interp(xs, X_IDXS, self.g0) + switch_part
+      g0 = np.interp(xs, X_IDXS, self.g0)
+      sw = switch_part
+      if c_ctr is not None:
+        # A8 (Keep Right build 18 Dec 2026, owner 18 Dec 01:35; trace: inster-dev results/2026-12-18_keep_right_build): an OUTWARD switch
+        # of the right reference (line -> edge, a re-initialisation step) rebases the start only as far as the centre limit (or the limited
+        # target T4 where a safety bound puts it left of the centre).  Before, the whole switch part was rebased so the target held still
+        # while the centre limit moved out with the new reference: the target stayed metres left of the centre (logged to -50 m) and was
+        # approached back at 0.2 m/s only.  Beyond the centre the target now rides out with the reference, at the lane limit's own
+        # outward pace (1.5 s, owner 22 Nov 02:31).  The start at the car (creation) and inward switches are unchanged.
+        room = np.maximum(np.maximum(y_r - c_ctr, g4) - g0, 0.0)
+        sw = np.where(switch_part > 0.0, np.minimum(switch_part, room), switch_part)
+        self.centre_cap = switch_part - sw
+      self.g0 = g0 + sw
       self.a_lim = np.interp(xs, X_IDXS, self.a_lim)
       self.u = np.interp(xs, X_IDXS, self.u)
     self.created = False
     if reset or self.g0 is None:
       self._start_at_the_car(yr0)
-    g4 = y_r - t4
+      self.centre_cap = np.zeros(NX)
     return self._target(y_r, g4, w, dt)
 
   def _target(self, y_r: np.ndarray, g4: np.ndarray, w: float, dt: float) -> np.ndarray:
@@ -1253,7 +1269,7 @@ class RightLineBlendful:
     reasons = (a <= 0.0, was_episode and not in_episode, yield_ended, present and not self.ref_present_prev, self.mode_on,
                self.move.created, w_rl <= 1e-9)
     self.ref_present_prev, self.mode_on = present, False
-    t_rl = self.move.update(y_r, t4, w_rl, switch_part, vx0, dt, self.move.created)
+    t_rl = self.move.update(y_r, t4, w_rl, switch_part, vx0, dt, self.move.created, c_ctr=c_ctr)
     target = self.safety_bounds(t_rl, t_bound_line, t_bound_edge, w_e)  # T_RL <= T4 already holds the object bound and the bounds
     # --- correction (B4)
     d_rl, k0_rl, k_fit, d_clipped = self._correction(target, plan_x, plan_y, v, s_r)
@@ -1325,7 +1341,7 @@ class RightLineBlendful:
       'car_left': self.car_left, 'bound_left_in_window': bound_left_in_window,
       'delivered': delivered, 'trl_minus_centre': trl_minus_centre,
       'move_reset': sum(int(r_) << i for i, r_ in enumerate(reasons)), 'switch_part': float(np.interp(iL, X_IDXS, switch_part)),
-      'move_limiting': mv.limiting, 'rotation_scale': ROTATION_SCALES.index(self.rotation_scale), 'radar': rc,
+      'move_limiting': mv.limiting, 'centre_cap': float(np.interp(iL, X_IDXS, mv.centre_cap)), 'rotation_scale': ROTATION_SCALES.index(self.rotation_scale), 'radar': rc,
     }
     return RightResult(k0=float(k0), fading=fading, yield_active=yield_active or car_trig, no_growth=no_growth, caps=caps,
                        yield_q=float(q_eff), own_yield=bool(car_trig),
@@ -1586,6 +1602,7 @@ def fill_log(builder, ctl: BlendfulCorrection, mode: int, v_ego: float) -> None:
   builder.blendfulDetectorGain = float(lg['det_gain'])
   builder.blendfulRightLineHold = float(lg['line_hold'])  # Keep Right lane limit: the right line's share in the raw limit at the look-ahead
   builder.blendfulRegularShare = float(lg['f_up'])  # C2: factor on Regular's share in Right line
+  builder.blendfulStartCentreCap = float(lg['centre_cap'])  # A8: outward switch part not rebased (the target would sit left of the centre; at L)
   builder.blendfulAuthorityLimited = bool(lg['authority_limited'])
   builder.blendfulDeliveredSource = int(lg['delivered'])
   builder.blendfulTargetMinusCentre = float(lg['trl_minus_centre'])
