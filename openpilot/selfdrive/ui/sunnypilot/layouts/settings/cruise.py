@@ -56,8 +56,13 @@ class CruiseLayout(Widget):
 
     self.scc_m_toggle = toggle_item_sp(
       title=tr("Smart Cruise Control - Map"),
-      description=tr("Use map data to estimate the appropriate speed to drive through turns ahead."),
+      description=tr("Use map data to estimate the appropriate speed to drive through turns ahead. With sunnypilot longitudinal control it brakes up to 1.2 m/s² (1.5 when late) once the driving model also sees the curve, otherwise gently."),
       param="SmartCruiseControlMap")
+
+    self.roundabout_toggle = toggle_item_sp(
+      title=tr("Roundabout Slowdown"),
+      description=tr("Slows to about 20 km/h before roundabouts of the built-in map (Switzerland, Austria; OpenStreetMap) and holds that speed in the ring, with the message \"Roundabout: you give way\". You must still give way: the car does not look for traffic in the ring. Pressing the gas ends it for that roundabout (a press held from before it came into range: once braking would begin). Needs a good GPS position: without the message nothing is known about the roundabout, so brake yourself."),
+      param="RoundaboutSlowdown")
 
     self.accel_boost_toggle = toggle_item_sp(
       title=tr("Acceleration Boost"),
@@ -102,6 +107,7 @@ class CruiseLayout(Widget):
       self.icbm_toggle,
       self.scc_v_toggle,
       self.scc_m_toggle,
+      self.roundabout_toggle,
       self.accel_boost_toggle,
       self.custom_acc_toggle,
       self.custom_acc_short_increment,
@@ -158,6 +164,7 @@ class CruiseLayout(Widget):
           self.icbm_toggle.show_description(True)
 
       self.accel_boost_toggle.action_item.set_enabled(has_long)
+      self.roundabout_toggle.action_item.set_enabled(has_long)
 
       if has_long or has_icbm:
         self.custom_acc_toggle.action_item.set_enabled(((has_long and not ui_state.CP.pcmCruise) or has_icbm) and ui_state.is_offroad())
@@ -168,6 +175,7 @@ class CruiseLayout(Widget):
           ui_state.params.remove("CustomAccIncrementsEnabled")
           ui_state.params.remove("SmartCruiseControlVision")
           ui_state.params.remove("SmartCruiseControlMap")
+          ui_state.params.remove("RoundaboutSlowdown")
         self.custom_acc_toggle.action_item.set_enabled(False)
         self.scc_v_toggle.action_item.set_enabled(False)
         self.scc_m_toggle.action_item.set_enabled(False)
@@ -176,6 +184,7 @@ class CruiseLayout(Widget):
       has_icbm = has_long = False
       self.icbm_toggle.action_item.set_enabled(False)
       self.accel_boost_toggle.action_item.set_enabled(False)
+      self.roundabout_toggle.action_item.set_enabled(False)
       self.icbm_toggle.set_description(tr(ONROAD_ONLY_DESCRIPTION))
 
     show_custom_acc_desc = False

@@ -172,8 +172,8 @@ class TestOwnerDefaults22Nov(OpenpilotTestCase):
     # a key removed by software (e.g. a capability check) is unset, so the next manager start fills the default again
     params = Params()
     manager_start(params)
-    for k in ("AlphaLongitudinalEnabled", "SmartCruiseControlVision", "SmartCruiseControlMap"):
+    for k in ("AlphaLongitudinalEnabled", "SmartCruiseControlVision", "SmartCruiseControlMap", "RoundaboutSlowdown"):
       params.remove(k)
     manager_start(params)
-    for k in ("AlphaLongitudinalEnabled", "SmartCruiseControlVision", "SmartCruiseControlMap"):
+    for k in ("AlphaLongitudinalEnabled", "SmartCruiseControlVision", "SmartCruiseControlMap", "RoundaboutSlowdown"):
       assert params.get(k) is True, k

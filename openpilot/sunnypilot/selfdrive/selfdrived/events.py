@@ -249,6 +249,24 @@ EVENTS_SP: dict[int, dict[str, Alert | AlertCallbackType]] = {
       Priority.LOW, VisualAlert.none, AudibleAlert.prompt, 0.1),
   },
 
+  # Inster: roundabout slowdown (option 1A): once per roundabout; the car does not give way by itself
+  EventNameSP.roundaboutGiveWay: {
+    ET.WARNING: Alert(
+      "Roundabout: you give way",
+      "Slowing for the roundabout",
+      AlertStatus.userPrompt, AlertSize.mid,
+      Priority.MID, VisualAlert.none, AudibleAlert.prompt, 4.),
+  },
+
+  # Inster: an announced roundabout slowdown ends without the driver (position lost, jump, motorway beside the road)
+  EventNameSP.roundaboutSlowdownEnded: {
+    ET.WARNING: Alert(
+      "Roundabout slowdown ended",
+      "Brake yourself if needed",
+      AlertStatus.userPrompt, AlertSize.mid,
+      Priority.MID, VisualAlert.none, AudibleAlert.prompt, 4.),
+  },
+
   EventNameSP.bigModelReady: {
     ET.PERMANENT: Alert(
       "Big Model Ready",

@@ -29,6 +29,7 @@ SETTINGS = {
   "CustomAccIncrementsEnabled": True,
   "SmartCruiseControlVision": True,
   "SmartCruiseControlMap": True,
+  "RoundaboutSlowdown": True,
   "IntelligentCruiseButtonManagement": True,
   "SpeedLimitMode": int(Mode.assist),
   "SpeedLimitValueOffset": 3,
@@ -138,7 +139,7 @@ class TestCardKeepsSettings(OpenpilotTestCase):
     assert not CI.CP.openpilotLongitudinalControl and CI.CP_SP.pcmCruiseSpeed
     sunnypilot_interfaces.setup_interfaces(CI, self.params)
     assert self.params.get("SpeedLimitMode") == int(Mode.warning)
-    for k in ("CustomAccIncrementsEnabled", "SmartCruiseControlVision", "SmartCruiseControlMap"):
+    for k in ("CustomAccIncrementsEnabled", "SmartCruiseControlVision", "SmartCruiseControlMap", "RoundaboutSlowdown"):
       assert self.params.get(k) is None, k  # removed
     # the car-side cleanup never touches these
     assert self.params.get_bool("AlphaLongitudinalEnabled") and self.params.get_bool("AutoLaneChangeBsmDelay")

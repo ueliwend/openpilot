@@ -5,9 +5,16 @@ This file is part of sunnypilot and is licensed under the MIT License.
 See the LICENSE.md file in the root directory for more details.
 """
 
+import math
+import threading
+
 from openpilot.cereal import messaging, custom
 from opendbc.car import structs
 from openpilot.common.constants import CV
+from openpilot.common.gps import get_gps_location_service
+from openpilot.common.params import Params
+from openpilot.common.realtime import DT_MDL
+from openpilot.sunnypilot import PARAMS_UPDATE_PERIOD
 from openpilot.selfdrive.car.cruise import V_CRUISE_MAX
 from openpilot.selfdrive.controls.lib.accel_boost import AccelBoost
 from openpilot.sunnypilot.selfdrive.controls.lib.accel_boost import AccelBoostSP
@@ -17,6 +24,21 @@ from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.speed_limit_assist 
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.speed_limit_resolver import SpeedLimitResolver
 from openpilot.sunnypilot.selfdrive.selfdrived.events import EventsSP
 from openpilot.sunnypilot.models.helpers import get_active_bundle
+from openpilot.sunnypilot.selfdrive.controls.lib.known_distance_brake import KnownDistanceBrake, Target, KdSource, A_COMF
+from openpilot.sunnypilot.selfdrive.controls.lib.roundabout import RoundaboutSlowdown, R_EARTH, fix_usable, position_age, \
+  D_STEP as RB_D_STEP, K_CORR as RB_K_CORR, ODO_MAX as RB_ODO_MAX
+from openpilot.sunnypilot.selfdrive.controls.lib.smart_cruise_control import MIN_V as SCC_MIN_V
+from openpilot.sunnypilot.selfdrive.controls.lib.smart_cruise_control.map_controller import distance_to_point, TO_RADIANS, \
+  TARGET_OFFSET
+
+EventNameSP = custom.OnroadEventSP.EventName
+
+# Map curves (DESIGN.md §3.3): today's gentle strength unless the driving model's own path shows the same curve
+A_MAP_UNCONFIRMED = 0.5   # m/s^2, = A_CRUISE_MIN: what a map curve got before this change
+TARGET_LAT_ACCEL_MAPD = 2.0  # m/s^2: mapd's v = sqrt(2.0 / curvature) (mapd v1.12.0 math.go:17), so kappa_map = 2.0 / v^2
+CONFIRM_RATIO = 0.5       # the model's curvature near the point must reach this share of mapd's
+CONFIRM_WINDOW = 20.0     # m: around the point's distance, along the model's path
+MAP_NEAREST_MAX = 50.0    # m: mapd's path (polyline) must be this close, else its list is not for this road
 
 LongitudinalPlanSource = custom.LongitudinalPlanSP.LongitudinalPlanSource
 
@@ -36,6 +58,24 @@ class LongitudinalPlannerSP:
 
     self.output_v_target = 0.
     self.output_a_target = 0.
+
+    # Known-distance braking (2A) and roundabout slowdown (1A)
+    self.params_sp = Params()
+    self.kd = KnownDistanceBrake(CP.longitudinalActuatorDelay, DT_MDL)
+    self.roundabout = RoundaboutSlowdown(DT_MDL)
+    self.roundabout_enabled = self.params_sp.get_bool("RoundaboutSlowdown")
+    self.gps_service = get_gps_location_service(self.params_sp)
+    self.kd_frame = 0
+    self.kd_output = None
+    self.gps_new_fix = False
+    self.map_points = {}      # key -> [v_target, distance to the point along mapd's path, confirmed]
+    self.map_passed = set()   # keys of points the car has passed
+    self.map_odo_no_fix = 0.0  # m driven since the last usable fix (review round 3, R3-S2)
+    self.rb_loading = None
+    self.map_curve_v = 0.
+    self.map_curve_d = 0.
+    self.map_curve_kmodel = 0.
+    self.map_curve_confirmed = False
 
   def update_targets(self, sm: messaging.SubMaster, v_ego: float, a_ego: float, v_cruise: float) -> tuple[float, float]:
     CS = sm['carState']
@@ -66,6 +106,141 @@ class LongitudinalPlannerSP:
     self.source = min(targets, key=lambda k: targets[k][0])
     self.output_v_target, self.output_a_target = targets[self.source]
     return self.output_v_target, self.output_a_target
+
+  def _gps(self, sm: messaging.SubMaster):
+    """-> (message, new fix this cycle, age in s from the message's log time)"""
+    gps = sm[self.gps_service]
+    if sm.recv_frame[self.gps_service] == 0:
+      return gps, False, math.inf
+    return gps, bool(sm.updated[self.gps_service]), max(0.0, (sm.logMonoTime['carState'] - sm.logMonoTime[self.gps_service]) * 1e-9)
+
+  def _model_curvature_near(self, sm: messaging.SubMaster, d: float) -> float | None:
+    """largest |curvature| of the driving model's own path within CONFIRM_WINDOW of distance d, or None beyond its horizon"""
+    md = sm['modelV2']
+    xs, rates, vels = md.position.x, md.orientationRate.z, md.velocity.x
+    if len(xs) == 0 or len(rates) != len(xs) or len(vels) != len(xs) or d > xs[-1]:
+      return None
+    k = [abs(r) / max(v, 1.0) for x, r, v in zip(xs, rates, vels, strict=True) if abs(x - d) <= CONFIRM_WINDOW]
+    return max(k) if k else 0.0
+
+  def _map_fix(self, gps, v_ego: float, gps_age: float) -> None:
+    """at a new usable fix: the car's position along mapd's path (projection on its polyline) and the points ahead of it"""
+    pts = self.scc.map.target_velocities
+    lat0, lon0 = gps.latitude, gps.longitude
+    k = math.cos(math.radians(lat0))
+    xy = [(math.radians(p["longitude"] - lon0) * k * R_EARTH, math.radians(p["latitude"] - lat0) * R_EARTH) for p in pts]
+    cum = [0.0]
+    for (ax, ay), (bx, by) in zip(xy, xy[1:]):
+      cum.append(cum[-1] + math.hypot(bx - ax, by - ay))
+    best = None                                       # (distance to the polyline, along-path position of the car)
+    for i, ((ax, ay), (bx, by)) in enumerate(zip(xy, xy[1:])):
+      sx, sy = bx - ax, by - ay
+      seg2 = sx * sx + sy * sy
+      t = 0.0 if seg2 < 1e-6 else max(0.0, min(1.0, -(ax * sx + ay * sy) / seg2))
+      dist = math.hypot(ax + t * sx, ay + t * sy)
+      if best is None or dist < best[0]:
+        best = (dist, cum[i] + t * math.sqrt(seg2))
+    if best is None or best[0] > MAP_NEAREST_MAX:
+      self.map_points = {}                            # mapd's path is not this road
+      return
+    s_car = best[1] + max(0.0, v_ego) * position_age(gps_age)   # the car has moved on since the fix was taken
+    keys = set()
+    fresh = {}
+    for p, sj in zip(pts, cum, strict=True):
+      key = ("map", round(p["latitude"], 6), round(p["longitude"], 6))
+      keys.add(key)
+      ahead = sj - s_car
+      if key in self.map_passed or ahead <= 0.0:
+        if key in self.map_points or ahead <= 0.0:
+          self.map_passed.add(key)                    # passed: never a target again while mapd lists it
+        continue
+      tv = max(float(p["velocity"]), SCC_MIN_V)       # today's floor of the Map target (20 km/h)
+      old = self.map_points.get(key)
+      if old is None:
+        fresh[key] = [tv, ahead, False]
+      else:                                           # soft correction, as for roundabouts (no steps)
+        err = ahead - old[1]
+        fresh[key] = [tv, old[1] + max(-RB_D_STEP, min(RB_D_STEP, RB_K_CORR * err)), old[2]]
+    self.map_points = fresh
+    self.map_passed &= keys
+
+  def _map_curve_targets(self, sm: messaging.SubMaster, v_ego: float, gps, new_fix: bool, gps_age: float) -> list[Target]:
+    """SCC Map's mapd points ahead of the car as targets at a known distance (only with the SCC Map setting on;
+    DESIGN.md §3.3)"""
+    m = self.scc.map
+    usable = fix_usable(gps, gps_age)
+    if not m.enabled or not m.target_velocities:
+      self.map_points, self.map_passed = {}, set()
+    elif new_fix and usable:
+      self.map_odo_no_fix = 0.0
+      self._map_fix(gps, v_ego, gps_age)
+    else:
+      step = max(0.0, v_ego) * DT_MDL
+      self.map_odo_no_fix += step
+      for key in list(self.map_points):
+        v = self.map_points[key]
+        v[1] -= step
+        if v[1] <= 0.0:                               # passed (map points are not held past the point)
+          del self.map_points[key]
+          self.map_passed.add(key)
+      if self.map_odo_no_fix > RB_ODO_MAX:            # carried by wheel speed like a roundabout target, at most this far
+        self.map_points = {}
+
+    out = []
+    self.map_curve_v, self.map_curve_d, self.map_curve_kmodel, self.map_curve_confirmed = 0., 0., 0., False
+    best = None
+    for key, v in self.map_points.items():
+      tv, ahead, confirmed = v
+      if tv >= v_ego and not confirmed:
+        continue
+      if not confirmed:
+        km = self._model_curvature_near(sm, ahead)
+        if km is not None and km >= CONFIRM_RATIO * TARGET_LAT_ACCEL_MAPD / (tv * tv):
+          v[2] = confirmed = True                     # latched until the point is passed (or leaves mapd's list)
+      t = Target(tv, ahead - tv * TARGET_OFFSET, KdSource.mapCurve, key=key, a_cap=A_COMF if confirmed else A_MAP_UNCONFIRMED)
+      out.append(t)
+      need = (v_ego * v_ego - tv * tv) / max(t.d, 1.0)
+      if best is None or need > best[0]:
+        best = (need, t, ahead)
+    if best is not None:
+      t = best[1]
+      self.map_curve_v, self.map_curve_d, self.map_curve_confirmed = t.v, t.d, t.a_cap >= A_COMF
+      km = self._model_curvature_near(sm, best[2])
+      self.map_curve_kmodel = km if km is not None else -1.0
+    return out
+
+  def update_known_distance(self, sm: messaging.SubMaster, v_ego: float, a_prev: float, others_min: float) -> float | None:
+    """-> this cycle's candidate of the known-distance braking rule, or None (DESIGN.md §3-4)"""
+    if self.kd_frame % int(PARAMS_UPDATE_PERIOD / DT_MDL) == 0:
+      self.roundabout_enabled = self.params_sp.get_bool("RoundaboutSlowdown")
+      # the list (about 1.5 s to build) is loaded in the background, only where it can be used
+      if self.roundabout_enabled and self.openpilot_longitudinal and self.rb_loading is None and not self.roundabout.list.loaded:
+        self.rb_loading = threading.Thread(target=self.roundabout.list.load, name="roundabout-list", daemon=True)
+        self.rb_loading.start()
+    self.kd_frame += 1
+
+    cc = sm['carControl']
+    gas_override = bool(cc.cruiseControl.override or sm['carState'].gasPressed)
+    engaged = bool(cc.enabled) and self.openpilot_longitudinal
+    gps, new_fix, gps_age = self._gps(sm)
+    self.gps_new_fix = new_fix
+
+    targets = []
+    rb = self.roundabout.update(self.roundabout_enabled, engaged, gps, new_fix, gps_age, v_ego, gas_override)
+    if rb is not None:
+      targets.append(rb)
+    map_targets = self._map_curve_targets(sm, v_ego, gps, new_fix, gps_age)
+    if engaged and not gas_override:
+      targets += map_targets
+
+    self.kd.update(targets, v_ego, a_prev, others_min, engaged and not gas_override)
+    self.roundabout.notify_braking(self.kd.has_candidate and self.kd.source == KdSource.roundabout and self.kd.a_out < 0.0, v_ego)
+    if self.roundabout.event:
+      self.events_sp.add(EventNameSP.roundaboutGiveWay)
+    if self.roundabout.event_ended:
+      self.events_sp.add(EventNameSP.roundaboutSlowdownEnded)
+    self.kd_output = self.kd.a_out if self.kd.has_candidate else None
+    return self.kd_output
 
   def update(self, sm: messaging.SubMaster) -> None:
     if self.accel_boost_sp.update_params():
@@ -122,6 +297,61 @@ class LongitudinalPlannerSP:
     assist.active = self.sla.is_active
     assist.vTarget = float(self.sla.output_v_target)
     assist.aTarget = float(self.sla.output_a_target)
+
+    # Known-distance braking and roundabout slowdown
+    kd = longitudinalPlanSP.knownDistance
+    k = self.kd
+    kd.active = k.active
+    kd.releasing = k.releasing
+    kd.candidate = self.kd_output is not None
+    kd.source = k.source
+    kd.branch = k.branch
+    kd.vTarget = float(k.v_target)
+    kd.distance = float(k.distance)
+    kd.distanceEff = float(k.distance_eff)
+    kd.aRequired = float(k.a_required)
+    kd.aCap = float(k.a_cap)
+    kd.aWant = float(k.a_want)
+    kd.aOut = float(k.a_out)
+    kd.othersMin = float(getattr(k, "others_min", 0.0))
+    kd.late = k.late
+    kd.runnerUpSource = k.runner_up_source
+    kd.runnerUpA = float(k.runner_up_a)
+    kd.targets = len(k.states)
+    rb = kd.roundabout
+    r = self.roundabout
+    rb.state = r.state
+    rb.enabled = r.enabled
+    rb.listLoaded = r.list.loaded
+    rb.listVersion = r.list.version
+    rb.ringId = r.ring
+    rb.entryIdx = r.entry
+    rb.lineClass = r.line_class
+    rb.ringRadius = float(r.ring_radius)
+    rb.distance = float(r.distance)
+    rb.distanceFix = float(r.d_fix)
+    rb.lateralError = float(r.lateral)
+    rb.headingError = float(r.heading_err)
+    rb.lineFlag = r.flag
+    rb.gpsAccuracy = float(r.gps_accuracy)
+    rb.gpsAge = float(min(r.gps_age, 1e3))
+    rb.newFix = self.gps_new_fix
+    rb.jump = r.jump
+    rb.ambiguous = r.ambiguous
+    rb.confirmFixes = r.confirm_n
+    rb.lostFixes = r.lost_n
+    rb.odoNoFix = float(r.odo_no_fix)
+    rb.ringDistance = float(r.ring_odo)
+    rb.announced = r.announced
+    rb.messageGiveWay = r.event
+    rb.messageEnded = r.event_ended
+    rb.endReason = r.end_reason
+    mc = kd.mapCurve
+    mc.vTarget = float(self.map_curve_v)
+    mc.distance = float(self.map_curve_d)
+    mc.confirmed = self.map_curve_confirmed
+    mc.modelCurvature = float(self.map_curve_kmodel)
+    mc.points = len(self.map_points)
 
     # E2E Alerts
     e2eAlerts = longitudinalPlanSP.e2eAlerts

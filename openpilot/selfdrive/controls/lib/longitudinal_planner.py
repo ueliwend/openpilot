@@ -43,6 +43,7 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     self.v_desired_filter = FirstOrderFilter(init_v, 2.0, self.dt)
     self.a_cruise = init_a
     self.output_a_target = init_a
+    self.a_sent = init_a   # the published aTarget of the last cycle (start value of the known-distance rule)
     self.output_should_stop = False
 
     self.v_desired_trajectory = np.zeros(CONTROL_N)
@@ -115,9 +116,15 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
                   (self.a_cruise, LongitudinalPlanSource.cruise, cruise_should_stop),
                   (output_a_target_e2e, LongitudinalPlanSource.e2e, output_should_stop_e2e)]
 
+    # Known-distance braking (roundabouts, map curves): its own candidate (Inster 2A / 1A)
+    a_known = LongitudinalPlannerSP.update_known_distance(self, sm, v_ego, self.a_sent, min(c[0] for c in candidates))
+    if a_known is not None:
+      candidates.append((a_known, LongitudinalPlanSource.knownDistance, False))
+
     output_a_target, self.mpc.source, _ = min(candidates, key=lambda c: c[0])
     self.output_should_stop = any(should_stop for _, _, should_stop in candidates)
     self.output_a_target = np.clip(output_a_target, ACCEL_MIN, ACCEL_MAX)
+    self.a_sent = float(self.output_a_target)
 
     self.v_desired_filter.x = self.v_desired_filter.x + self.dt * (self.output_a_target + a_prev) / 2.0
 

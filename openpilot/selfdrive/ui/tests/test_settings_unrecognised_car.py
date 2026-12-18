@@ -51,6 +51,7 @@ SETTINGS = {
   "CustomAccIncrementsEnabled": True,
   "SmartCruiseControlVision": True,
   "SmartCruiseControlMap": True,
+  "RoundaboutSlowdown": True,
   "IntelligentCruiseButtonManagement": True,
   "SpeedLimitMode": int(Mode.assist),
   "SpeedLimitValueOffset": 3,
@@ -152,7 +153,7 @@ class TestUIStateKeepsSettings(OpenpilotTestCase):
   def test_recognised_inster_without_longitudinal_keeps_upstream_rules(self):
     seed(self.params, IntelligentCruiseButtonManagement=False, LateralJerkTorqueController=False, NeuralNetworkLateralControl=False)
     ui_state_sp(inster_cp(False), inster_cp_sp(), has_long=False)._enforce_constraints()
-    for k in ("CustomAccIncrementsEnabled", "SmartCruiseControlVision", "SmartCruiseControlMap"):
+    for k in ("CustomAccIncrementsEnabled", "SmartCruiseControlVision", "SmartCruiseControlMap", "RoundaboutSlowdown"):
       assert self.params.get(k) is None, k
     assert self.params.get_bool("AlphaLongitudinalEnabled")  # alpha is available on the Inster
     assert self.params.get_bool("AutoLaneChangeBsmDelay")  # HAS_BSM set
@@ -199,7 +200,7 @@ class TestSettingsPanelsKeepSettings(OpenpilotTestCase):
     self.run_panels(fake_ui_state(inster_cp(False), inster_cp_sp(), has_long=False))
     assert self.params.get("SpeedLimitMode") == int(Mode.warning)
     assert self.params.get("ChevronInfo") == 0
-    for k in ("CustomAccIncrementsEnabled", "SmartCruiseControlVision", "SmartCruiseControlMap"):
+    for k in ("CustomAccIncrementsEnabled", "SmartCruiseControlVision", "SmartCruiseControlMap", "RoundaboutSlowdown"):
       assert self.params.get(k) is None, k
     assert self.params.get_bool("AlphaLongitudinalEnabled") and self.params.get_bool("AutoLaneChangeBsmDelay")
 

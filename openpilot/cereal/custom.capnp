@@ -206,6 +206,7 @@ struct LongitudinalPlanSP @0xf35cc4560bbf6ec2 {
   aTarget @5 :Float32;
   events @6 :List(OnroadEventSP.Event);
   e2eAlerts @7 :E2eAlerts;
+  knownDistance @8 :KnownDistanceBrake;
 
   deprecated :group {
     dec @0 :DynamicExperimentalControlDEPRECATED;
@@ -312,6 +313,93 @@ struct LongitudinalPlanSP @0xf35cc4560bbf6ec2 {
     greenLightAlert @0 :Bool;
     leadDepartAlert @1 :Bool;
   }
+
+  # Inster: braking for targets at a known distance (option 2A) and the roundabout slowdown (option 1A)
+  struct KnownDistanceBrake {
+    active @0 :Bool;          # a target is followed (braking or holding)
+    releasing @1 :Bool;       # targets ended, output ramps back
+    candidate @2 :Bool;       # the rule is a candidate of the plan this cycle
+    source @3 :KnownDistanceSource;   # the ruling target's source
+    vTarget @4 :Float32;      # m/s
+    distance @5 :Float32;     # m to the point (roundabout: the ring node)
+    distanceEff @6 :Float32;  # m after the commands in flight and the remaining ramp-in
+    aRequired @7 :Float32;    # m/s^2, positive = braking
+    aCap @8 :Float32;         # m/s^2 strongest braking allowed now for the ruling target
+    aOut @9 :Float32;         # m/s^2 the candidate (jerk-limited)
+    late @10 :Bool;           # latched: A_COMF does not suffice
+    roundabout @11 :Roundabout;
+    mapCurve @12 :MapCurve;
+    branch @13 :Text;         # plan / hold / release / off
+    aWant @14 :Float32;       # m/s^2 the ruling target's command before the jerk limit
+    othersMin @15 :Float32;   # m/s^2 lowest of the planner's other candidates
+    runnerUpSource @16 :KnownDistanceSource;
+    runnerUpA @17 :Float32;
+    targets @18 :UInt16;      # targets known this cycle
+
+    enum KnownDistanceSource {
+      none @0;
+      roundabout @1;
+      mapCurve @2;
+    }
+
+    struct Roundabout {
+      state @0 :RoundaboutState;
+      enabled @1 :Bool;         # setting RoundaboutSlowdown
+      listLoaded @2 :Bool;
+      listVersion @3 :Text;     # map release + roads.dat sha prefix
+      ringId @4 :Int32;         # index in the list, -1 none
+      entryIdx @5 :Int32;       # approach line index, -1 none
+      lineClass @6 :Text;       # OSM highway class of the approach line
+      ringRadius @7 :Float32;   # m
+      distance @8 :Float32;     # m along the approach line to the ring node (advanced by wheel speed)
+      distanceFix @9 :Float32;  # m from the last fix (age-corrected)
+      lateralError @10 :Float32; # m
+      headingError @11 :Float32; # deg
+      lineFlag @12 :UInt8;      # 0 ok, 1 parallel road near, 2 parallel motorway / trunk near
+      gpsAccuracy @13 :Float32; # VDOP of the fix (gpsLocation.verticalAccuracy; the fix gate), not metres
+      gpsAge @14 :Float32;      # s since the fix was published (the fix latency of ~0.64 s comes on top)
+      newFix @15 :Bool;
+      jump @16 :Bool;           # fix rejected as a jump this cycle
+      ambiguous @17 :Bool;      # two roundabouts match: no new match
+      confirmFixes @18 :UInt8;
+      lostFixes @19 :UInt8;
+      odoNoFix @20 :Float32;    # m driven since the last usable fix
+      ringDistance @21 :Float32; # m driven past the ring node
+      announced @22 :Bool;      # message given for this roundabout
+      messageGiveWay @23 :Bool; # "Roundabout: you give way" this cycle
+      messageEnded @24 :Bool;   # "Roundabout slowdown ended" this cycle
+      endReason @25 :RoundaboutEnd;
+    }
+
+    enum RoundaboutState {
+      off @0;
+      idle @1;
+      approach @2;
+      ring @3;
+      overridden @4;
+      unavailable @5;
+      confirming @6;
+    }
+
+    enum RoundaboutEnd {
+      none @0;
+      ringLeft @1;
+      turnedOff @2;
+      gas @3;
+      positionLost @4;
+      jump @5;
+      fastRoadNear @6;
+      disabled @7;
+    }
+
+    struct MapCurve {
+      vTarget @0 :Float32;      # m/s of the most binding map point (floor 20 km/h)
+      distance @1 :Float32;     # m
+      confirmed @2 :Bool;       # latched: the model's own path shows the curve near that distance
+      modelCurvature @3 :Float32; # 1/m largest model curvature near that distance, -1 beyond its horizon
+      points @4 :UInt16;
+    }
+  }
 }
 
 struct OnroadEventSP @0xda96579883444c35 {
@@ -360,6 +448,8 @@ struct OnroadEventSP @0xda96579883444c35 {
     e2eChime @23;
     laneChangeRoadEdge @24;
     bigModelReady @25;
+    roundaboutGiveWay @26;
+    roundaboutSlowdownEnded @27;
   }
 }
 

@@ -1251,6 +1251,7 @@ struct LongitudinalPlan @0xe00b5b3eba12876c {
     lead1 @2;
     lead2 @3;
     e2e @4;
+    knownDistance @5;  # Inster: braking for a target at a known distance (roundabout, map curve)
   }
 
 

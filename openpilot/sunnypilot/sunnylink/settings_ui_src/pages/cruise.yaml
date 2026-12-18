@@ -241,7 +241,7 @@ sections:
   - key: SmartCruiseControlMap
     widget: toggle
     title: Map
-    description: Use map data to estimate the appropriate speed to drive through turns ahead.
+    description: "Use map data to estimate the appropriate speed to drive through turns ahead. With sunnypilot longitudinal control it brakes up to 1.2 m/s² (1.5 when late) once the driving model also sees the curve, otherwise gently."
     visibility:
     - type: any
       conditions:
@@ -260,3 +260,9 @@ sections:
       - type: capability
         field: has_icbm
         equals: true
+  - key: RoundaboutSlowdown
+    widget: toggle
+    title: Roundabout Slowdown
+    description: "Slows to about 20 km/h before roundabouts of the built-in map (Switzerland, Austria; OpenStreetMap) and holds that speed in the ring, with the message \"Roundabout: you give way\". You must still give way: the car does not look for traffic in the ring. Pressing the gas ends it for that roundabout (a press held from before it came into range: once braking would begin). Needs a good GPS position: without the message nothing is known about the roundabout, so brake yourself."
+    enablement:
+    - $ref: '#/macros/longitudinal'

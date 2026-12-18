@@ -258,6 +258,7 @@ class UIStateSP:
       self.params.remove("CustomAccIncrementsEnabled")
       self.params.remove("SmartCruiseControlVision")
       self.params.remove("SmartCruiseControlMap")
+      self.params.remove("RoundaboutSlowdown")
 
 
 class DeviceSP:
