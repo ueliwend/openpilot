@@ -815,4 +815,5 @@ struct BlendfulInster @0xa4f1eb3323f5f582 {
   # Keep Right build 18 Dec 2026 (inster-dev results/2026-12-18_keep_right_build)
   blendfulRegularShare @98 :Float32;  # C2: factor on Regular's centring share in Right line (1 between two clear lines, 0 with a weak or missing line; 1 in the left blinker's hand-back)
   blendfulStartCentreCap @99 :Float32;  # A8: m of this frame's outward switch part NOT rebased into the move-speed limiter's start (it would have held the right-line target left of the centre limit; at L; 0 = none)
+  blendfulDriverYield @100 :Float32;  # B3c: factor on Keep Right's share, 1 = no yield, 0 = given way to the driver's torque against its correction (two-stage filtered)
 }

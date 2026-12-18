@@ -1772,3 +1772,34 @@ class TestA8StartNotLeftOfTheCentre:
         ref = ts
       else:
         assert np.max(np.abs(np.array(ts) - np.array(ref))) == 0.0
+
+
+class TestB3cDriverYield:
+  """B3c (Keep Right build 18 Dec 2026): Keep Right's share gives way continuously to the driver's torque against its correction (30 -> 120
+  raw, two-stage filter), to the model's own path; returns after the let-go; no switch, no reset."""
+  @staticmethod
+  def run(torque_fn, frames=520):
+    rl = br.RightLineBlendful()
+    out = []
+    for i in range(frames):
+      sc = Scene(v=13.0, width=4.5, pl=1.0, pr=1.0)
+      r = rl.update(sc.model_output(), 13.0, True, 0.0, 0.0, inputs(driver_torque=torque_fn(i)))
+      out.append((r.k0, r.log['g_drv'], r.log['k_rl']))
+    return np.array(out)
+
+  def test_gives_way_to_torque_against_and_comes_back(self):
+    hold = lambda i: 200.0 if 300 <= i < 360 else 0.0  # 3 s against (left) a rightward correction, then let go
+    o = self.run(hold)
+    base = self.run(lambda i: 0.0)
+    assert o[299, 2] > 0.0 and o[299, 0] > 0.0  # Keep Right pulls right before the hold
+    assert np.all(o[:300, 0] == base[:300, 0])
+    assert o[359, 1] < 0.01 and abs(o[359, 0]) < 0.02 * base[359, 0]  # given way (Regular's share is 0 with k0_up = 0)
+    assert o[-1, 1] > 0.99  # back after the let-go
+    g = o[:, 1]
+    assert np.max(np.abs(np.diff(g))) < 0.1 and np.max(np.abs(np.diff(g, 2))) < 0.04  # no step in the factor or its rate
+
+  def test_light_torque_and_torque_with_the_correction_change_nothing(self):
+    base = self.run(lambda i: 0.0, frames=360)
+    for tq in (25.0, -200.0):  # below the 30 raw floor; or the driver steers right, with Keep Right
+      o = self.run(lambda i, tq=tq: tq if i >= 300 else 0.0, frames=360)
+      assert np.all(o[:, 1] == 1.0) and np.all(o[:, 0] == base[:, 0])

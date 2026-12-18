@@ -1462,7 +1462,7 @@ class TestLogging:
     assert msg.blendfulRadarClearanceObjects == rc.clearance_objects == 1
     assert msg.blendfulRadarLeadObjects == rc.lead_objects == 0
     assert abs(msg.blendfulRightLineHold - ctl.result.log['line_hold']) < 1e-6 and ctl.result.log['line_hold'] == 1.0
-    assert [f.proto.ordinal.explicit for f in fields] == list(range(100))  # field numbers stable, the new ones appended (C2: @98, A8: @99)
+    assert [f.proto.ordinal.explicit for f in fields] == list(range(101))  # field numbers stable, the new ones appended (C2: @98, A8: @99, B3c: @100)
 
   def test_fill_log_writes_the_episode_and_cue_fields(self):
     from openpilot.cereal import custom

@@ -89,6 +89,13 @@ CAR_LEFT_HYST = 0.02  # m, hysteresis of 'car left of the centre' for the larger
 # to upstream centring); the Regular hand-back window (mode Regular) keeps Regular's full share.
 REGULAR_SHARE_LINES_Q = (0.3, 0.6)
 SMOOTH_STAGE_TAU = 0.25  # s, each of the two stages of SmoothFactor (the factor's value and rate stay continuous)
+# Keep Right build 18 Dec 2026, B3c (owner 18 Dec 01:35): Keep Right's share gives way continuously to the driver's torque against its
+# delivered correction: factor 1 at or below DRIVER_YIELD_TORQUE[0], 0 at or above [1] (raw carState.steeringTorque; steeringPressed is at
+# 150), smoothstep between, through a two-stage SmoothFactor (falls with 2 x 0.25 s, about 0.5 s; returns after the let-go with
+# DRIVER_YIELD_TAU_RISE in its first stage).  Like the detector's factor it hands the share to the model's own path, not to Regular; no
+# threshold switch, no dwell, no reset.
+DRIVER_YIELD_TORQUE = (30.0, 120.0)
+DRIVER_YIELD_TAU_RISE = SMOOTH_STAGE_TAU  # s, first stage of the return after the let-go
 AUTHORITY_LIMITED_TIME = 2.0  # s: Regular delivered while T_RL is right of the centre this long -> 'authority-limited' (C611-2)
 # measurement-filter rotation lever (B2, rev 6.3): "design" = lever x (scale 1, default); "model_axis" = lever x vEgo / v_x(0)
 ROTATION_SCALES = ("design", "model_axis")
@@ -939,6 +946,7 @@ class RightInputs:
   c_delivered: float = 0.0  # last frame's delivered correction c, 1/m (rev 7.1: the detector's own-move estimate)
   lat_action_t: float = 0.275  # actuator delay, s (rev 7.1: the detector's own-move estimate)
   lat_active: bool = True  # carControl.latActive: the car follows the correction (fix 1: the own-move estimate is frozen while False)
+  driver_torque: float = 0.0  # B3c: carState.steeringTorque, raw (> 0 = the driver steers left)
   radar: RadarFrame | None = None  # the newest radarTracks message (B6a); None = no radar data: f_radar = 0, Right line = Regular
 
 
@@ -978,6 +986,8 @@ class RightLineBlendful:
     self.blink_on = Timed(off_time=1.0, on_time=0.3)
     self.f_blink = 1.0
     self.f_up = SmoothFactor()  # C2: Regular's share in Right line
+    self.g_drv = SmoothFactor(tau_rise=DRIVER_YIELD_TAU_RISE)  # B3c: Keep Right's share while the driver holds against it
+    self.k_r_prev = 0.0  # B3c: last frame's Keep Right correction k_R (its sign: the side the driver may hold against)
     self.width_mem = WidthMemory()
     self.radar = RadarClearance()
     self.restart_lane_tracking()
@@ -1298,7 +1308,13 @@ class RightLineBlendful:
     # (smoothstepped) fade, the Regular hand-back window keeps it whole; the factor passes SmoothFactor (continuous value and rate)
     f_lines = float(ss((min(l_q, r_q) - REGULAR_SHARE_LINES_Q[0]) / (REGULAR_SHARE_LINES_Q[1] - REGULAR_SHARE_LINES_Q[0])))
     f_up = self.f_up.update(1.0 if force_regular else 1.0 - float(ss(self.f_blink)) * (1.0 - f_lines), dt)
-    k0 = wts.w_rl * k_r * (1.0 if force_regular else g_det) + wts.w_up * k0_up * f_up
+    # B3c (owner 18 Dec 01:35): the driver's torque against Keep Right's correction (k > 0 is right, torque > 0 is left) lets Keep Right's
+    # share give way continuously, to the model's own path
+    tq_against = max(float(p.driver_torque) * float(np.sign(self.k_r_prev)), 0.0)
+    u_drv = 1.0 - float(ss((tq_against - DRIVER_YIELD_TORQUE[0]) / (DRIVER_YIELD_TORQUE[1] - DRIVER_YIELD_TORQUE[0])))
+    g_drv = self.g_drv.update(u_drv, dt)
+    self.k_r_prev = k_r
+    k0 = wts.w_rl * k_r * (1.0 if force_regular else g_det * g_drv) + wts.w_up * k0_up * f_up
     if fading:
       k0 = 0.0
     right_only = bool(q_R > 0.5 and l_q < 0.3)
@@ -1313,7 +1329,7 @@ class RightLineBlendful:
       'away_car': q_y, 'det_offset': self.detector.offset, 'det_usual': self.detector.usual or 0.0, 'det_own': self.detector.y_own,
       'det_away': self.detector.away, 'a_star_q': qa, 'q_strength': q_s, 's_r': s_r, 'w_c': w_c, 'right_only': right_only,
       'curve_accel': abs(model_curvature) * v ** 2, 'yield_active': yield_active or car_trig, 'bound_active': bound_active,
-      'det_strength': f_det, 'det_levels': (det_lower, det_upper), 'det_gain': g_det, 'f_up': f_up,
+      'det_strength': f_det, 'det_levels': (det_lower, det_upper), 'det_gain': g_det, 'f_up': f_up, 'g_drv': g_drv, 'u_drv': u_drv,
       'k_rl': k0_rl, 'weights': (wts.w_rl, wts.w_up), 'l_c': profile_length(max(v, 1.0)), 'd': d_rl, 'd_clipped': d_clipped, 'filter_ms': t_filter,
       'filtered': np.concatenate([[np.interp(xq, X_IDXS, f) for xq in (0.0, 0.5 * look, look, 1.5 * look)] for f in filt]),
       'raw': np.concatenate([[np.interp(xq, X_IDXS, r_) for xq in (0.0, 0.5 * look, look, 1.5 * look)] for r_ in raw]),
@@ -1602,6 +1618,7 @@ def fill_log(builder, ctl: BlendfulCorrection, mode: int, v_ego: float) -> None:
   builder.blendfulDetectorGain = float(lg['det_gain'])
   builder.blendfulRightLineHold = float(lg['line_hold'])  # Keep Right lane limit: the right line's share in the raw limit at the look-ahead
   builder.blendfulRegularShare = float(lg['f_up'])  # C2: factor on Regular's share in Right line
+  builder.blendfulDriverYield = float(lg['g_drv'])  # B3c: factor on Keep Right's share from the driver's torque against it
   builder.blendfulStartCentreCap = float(lg['centre_cap'])  # A8: outward switch part not rebased (the target would sit left of the centre; at L)
   builder.blendfulAuthorityLimited = bool(lg['authority_limited'])
   builder.blendfulDeliveredSource = int(lg['delivered'])
