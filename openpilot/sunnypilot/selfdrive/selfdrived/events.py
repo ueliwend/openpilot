@@ -12,6 +12,7 @@ from openpilot.sunnypilot.selfdrive.selfdrived.events_base import EventsBase, Pr
   NoEntryAlert, ImmediateDisableAlert, EngagementAlert, AlertCallbackType, wrong_car_mode_alert
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit import PCM_LONG_REQUIRED_MAX_SET_SPEED, CONFIRM_SPEED_THRESHOLD
 from openpilot.common.hardware import HARDWARE
+from openpilot.common.realtime import DT_CTRL
 
 AlertSize = log.SelfdriveState.AlertSize
 AlertStatus = log.SelfdriveState.AlertStatus
@@ -25,6 +26,34 @@ EventNameSP = custom.OnroadEventSP.EventName
 EVENT_NAME_SP = {v: k for k, v in EventNameSP.schema.enumerants.items()}
 
 IS_MICI = HARDWARE.get_device_type() == 'mici'
+
+
+# Inster (Av plus, owner 18 Dec 2026 00:09): before a mapped motorway exit on the signalled side the road-edge alert keeps its text,
+# status and size but plays no sound; everywhere else it is upstream's. The block itself (modeld) is not touched.
+MAP_EXIT_MAX_AGE = 2.5  # s: liveMapDataSP is sent at 1 Hz; an older message (or none) gives the sound as upstream
+
+
+def motorway_exit_on_side(sm: messaging.SubMaster) -> bool:
+  """a fresh liveMapDataSP (valid position) shows a mapped motorway exit ahead on the side of the signalled lane change"""
+  if 'liveMapDataSP' not in sm.data or 'modelV2' not in sm.data:
+    return False
+  if not sm.recv_frame['liveMapDataSP'] or not sm.valid['liveMapDataSP']:
+    return False
+  if (sm.frame - sm.recv_frame['liveMapDataSP']) * DT_CTRL > MAP_EXIT_MAX_AGE:
+    return False
+  lmd = sm['liveMapDataSP']
+  direction = sm['modelV2'].meta.laneChangeDirection
+  return bool((direction == log.LaneChangeDirection.right and lmd.motorwayExitAheadRight) or
+              (direction == log.LaneChangeDirection.left and lmd.motorwayExitAheadLeft))
+
+
+def lane_change_road_edge_alert(CP: car.CarParams, CS: car.CarState, sm: messaging.SubMaster, metric: bool, soft_disable_time: int,
+                                personality) -> Alert:
+  return Alert(
+    "Lane Change Unavailable: Road Edge",
+    "",
+    AlertStatus.userPrompt, AlertSize.small,
+    Priority.LOW, VisualAlert.none, AudibleAlert.none if motorway_exit_on_side(sm) else AudibleAlert.prompt, 0.1)
 
 
 def speed_limit_adjust_alert(CP: car.CarParams, CS: car.CarState, sm: messaging.SubMaster, metric: bool, soft_disable_time: int, personality) -> Alert:
@@ -242,11 +271,7 @@ EVENTS_SP: dict[int, dict[str, Alert | AlertCallbackType]] = {
   },
 
   EventNameSP.laneChangeRoadEdge: {
-    ET.WARNING: Alert(
-      "Lane Change Unavailable: Road Edge",
-      "",
-      AlertStatus.userPrompt, AlertSize.small,
-      Priority.LOW, VisualAlert.none, AudibleAlert.prompt, 0.1),
+    ET.WARNING: lane_change_road_edge_alert,
   },
 
   # Inster: roundabout slowdown (option 1A): once per roundabout; the car does not give way by itself. Advisory: shown, no

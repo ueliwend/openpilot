@@ -552,6 +552,11 @@ struct LiveMapDataSP @0xf416ec09499d9d19 {
   speedLimitAhead @3 :Float32;
   speedLimitAheadDistance @4 :Float32;
   roadName @5 :Text;
+  # Inster (Av plus): a mapped motorway exit within sunnypilot/mapd/motorway_exits.py WINDOW_M ahead on the car's carriageway,
+  # by the side the exit leaves to (offline OSM exit list); distance to the nearest flagged exit node (m), 0 if none
+  motorwayExitAheadLeft @6 :Bool;
+  motorwayExitAheadRight @7 :Bool;
+  motorwayExitDistance @8 :Float32;
 }
 
 struct ModelDataV2SP @0xa1680744031fdb2d {

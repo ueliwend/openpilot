@@ -11,6 +11,7 @@ from openpilot.common.params import Params
 from openpilot.common.constants import CV
 from openpilot.selfdrive.car.cruise import V_CRUISE_UNSET
 from openpilot.sunnypilot.navd.helpers import coordinate_from_param
+from openpilot.sunnypilot.mapd.motorway_exits import MotorwayExits
 
 MAX_SPEED_LIMIT = V_CRUISE_UNSET * CV.KPH_TO_MS
 
@@ -25,6 +26,7 @@ class BaseMapData(ABC):
     self.localizer_valid = False
     self.last_bearing = None
     self.last_position = coordinate_from_param("LastGPSPositionLLK", self.params)
+    self.motorway_exits = MotorwayExits()   # Inster (Av plus): offline exit list; no list = no exit flags
 
   @abstractmethod
   def update_location(self) -> None:
@@ -42,6 +44,12 @@ class BaseMapData(ABC):
   def get_current_road_name(self) -> str:
     pass
 
+  def get_motorway_exits_ahead(self) -> tuple[float, float]:
+    """(left, right) distance to a mapped motorway exit ahead (m), -1 = none; only from this tick's valid position and heading"""
+    if not self.localizer_valid or self.last_position is None or self.last_bearing is None:
+      return -1.0, -1.0
+    return self.motorway_exits.ahead(self.last_position.latitude, self.last_position.longitude, self.last_bearing)
+
   def publish(self) -> None:
     speed_limit = self.get_current_speed_limit()
     next_speed_limit, next_speed_limit_distance = self.get_next_speed_limit_and_distance()
@@ -56,6 +64,10 @@ class BaseMapData(ABC):
     live_map_data.speedLimitAhead = next_speed_limit
     live_map_data.speedLimitAheadDistance = next_speed_limit_distance
     live_map_data.roadName = self.get_current_road_name()
+    left, right = self.get_motorway_exits_ahead()
+    live_map_data.motorwayExitAheadLeft = left >= 0
+    live_map_data.motorwayExitAheadRight = right >= 0
+    live_map_data.motorwayExitDistance = min((d for d in (left, right) if d >= 0), default=0.0)
 
     self.pm.send('liveMapDataSP', mapd_sp_send)
 

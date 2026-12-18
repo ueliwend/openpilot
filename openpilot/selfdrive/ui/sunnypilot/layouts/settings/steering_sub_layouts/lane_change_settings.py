@@ -59,7 +59,11 @@ class LaneChangeSettingsLayout(Widget):
     self._road_edge_block = toggle_item_sp(
       param="RoadEdgeLaneChangeEnabled",
       title=lambda: tr("Block Lane Change: Road Edge Detection"),
-      description=lambda: tr("Blocks the lane change if the model sees a road edge on your signaled side."),
+      description=lambda: tr("Blocks the lane change if the model sees a road edge on your signaled side. After the edge clears, " +
+                             "an auto lane change waits 2 s up to 80 km/h; from 100 km/h it waits the set time (at most 2 s), " +
+                             "or 0.1 s once the blinker has been on for 1.5 s, but never sooner than the set time after the " +
+                             "blinker. Before a motorway exit on that side (built-in map " +
+                             "of Switzerland and Austria) the road edge alert shows without sound."),
     )
 
     items = [
