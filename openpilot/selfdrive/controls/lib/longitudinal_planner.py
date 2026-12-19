@@ -9,8 +9,10 @@ from openpilot.common.realtime import DT_MDL
 from openpilot.selfdrive.modeld.constants import ModelConstants
 from openpilot.selfdrive.controls.lib.accel_boost import AccelBoost
 from openpilot.selfdrive.controls.lib.longcontrol import LongCtrlState
+from openpilot.selfdrive.controls.lib.inster_follow_band import FollowBand
 from openpilot.selfdrive.controls.lib.longitudinal_mpc_lib.long_mpc import LongitudinalMpc, LongitudinalPlanSource
 from openpilot.selfdrive.controls.lib.longitudinal_mpc_lib.long_mpc import T_IDXS as T_IDXS_MPC
+from openpilot.selfdrive.controls.lib.longitudinal_mpc_lib.long_mpc import get_T_FOLLOW, STOP_DISTANCE
 from openpilot.selfdrive.controls.lib.drive_helpers import CONTROL_N, get_accel_from_plan, should_stop
 from openpilot.selfdrive.car.cruise import V_CRUISE_MAX, V_CRUISE_UNSET
 from openpilot.common.swaglog import cloudlog
@@ -63,6 +65,7 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     self.fcw = False
     self.dt = dt
     self.accel_boost = AccelBoost()
+    self.follow_band = FollowBand(self.dt)   # Inster following band B5 (inster_follow_band.FOLLOW_BAND = False: off)
 
     self.v_desired_filter = FirstOrderFilter(init_v, 2.0, self.dt)
     self.a_cruise = init_a
@@ -112,6 +115,10 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
       self.mpc.set_cur_state(self.v_desired_filter.x, self.output_a_target)
     else:
       self.mpc.set_cur_state(v_ego, sm['carState'].aEgo)
+    if self.follow_band.on:
+      self.follow_band.weight(sm['radarState'].leadOne, v_ego, get_T_FOLLOW(sm['selfdriveState'].personality), STOP_DISTANCE,
+                              reset_state)
+      self.mpc.band_lead = self.follow_band.mpc_lead()
     self.mpc.update(sm['radarState'], personality=sm['selfdriveState'].personality)
 
     self.v_desired_trajectory = np.interp(CONTROL_N_T_IDX, T_IDXS_MPC, self.mpc.v_solution)
@@ -139,12 +146,20 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
 
     output_a_target_e2e = self.accel_boost.update(sm, output_a_target_e2e, output_a_target_mpc, self.a_cruise)
 
+    a_min_today = min(output_a_target_mpc, self.a_cruise, output_a_target_e2e)  # the known-distance rule sees today's min
+    if self.follow_band.on:
+      a_terms = self.follow_band.blend(output_a_target_mpc, output_a_target_e2e)
+      # the band's term replaces the lead / model terms (source: the one of the two that was lower)
+      if output_a_target_mpc <= output_a_target_e2e:
+        output_a_target_mpc, output_a_target_e2e = a_terms, max(output_a_target_e2e, a_terms)
+      else:
+        output_a_target_mpc, output_a_target_e2e = max(output_a_target_mpc, a_terms), a_terms
     candidates = [(output_a_target_mpc, self.mpc.source, output_should_stop_mpc),
                   (self.a_cruise, LongitudinalPlanSource.cruise, cruise_should_stop),
                   (output_a_target_e2e, LongitudinalPlanSource.e2e, output_should_stop_e2e)]
 
     # Known-distance braking (roundabouts, map curves): its own candidate (Inster 2A / 1A)
-    a_known = LongitudinalPlannerSP.update_known_distance(self, sm, v_ego, self.a_sent, min(c[0] for c in candidates))
+    a_known = LongitudinalPlannerSP.update_known_distance(self, sm, v_ego, self.a_sent, a_min_today)
     if a_known is not None:
       candidates.append((a_known, LongitudinalPlanSource.knownDistance, False))
 

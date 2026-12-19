@@ -2,6 +2,7 @@
 import json
 import os
 import time
+from types import SimpleNamespace
 import numpy as np
 from openpilot.cereal import log
 from opendbc.car.interfaces import ACCEL_MIN, ACCEL_MAX
@@ -264,6 +265,7 @@ class LongitudinalMpc:
     # Inster 3C: smaller standstill gap behind a radar-confirmed lead (stop_gap.py); one state per lead slot
     self.stop_gap = [StopGapShift(dt), StopGapShift(dt)]
     self.stop_gap_shift = [0.0, 0.0]  # m, the shifts used in the last update (tests and logs)
+    self.band_lead = None  # Inster following band (inster_follow_band.py): (dRel, vLead, aLeadK) of lead one as the cost sees it; None = the real lead
     self.reset()
     cloudlog.event("long_mpc_close_brake", comfort_brake=COMFORT_BRAKE, comfort_brake_close=COMFORT_BRAKE_CLOSE,
                    k_close=round(K_CLOSE, 6), v_close_ramp=V_CLOSE_RAMP, param_dim=PARAM_DIM)
@@ -407,6 +409,17 @@ class LongitudinalMpc:
     k_0 = self.k_close * smoothstep((v0 - vx[0][0]) / V_CLOSE_RAMP) if radarstate.leadOne.present else 0.0
     k_1 = self.k_close * smoothstep((v0 - vx[1][0]) / V_CLOSE_RAMP) if radarstate.leadTwo.present else 0.0
 
+    # Inster following band (inster_follow_band.py): the cost's lead one (obstacle and 3B's per-stage lead speed) is the band's lead
+    # (blend of the filtered and the measured distance / speed / acceleration), extrapolated as the real one; the constraint (min of
+    # x_obstacles), FCW and 3B's gain keep the real lead. Not while stop_gap holds the lead as standing (the band is off below 15 km/h).
+    cost_obs_0, cost_v_0 = lead_0_obstacle, vx[0]
+    if self.band_lead is not None and radarstate.leadOne.present and not self.stop_gap[0].held:
+      bd, bv, ba = self.band_lead
+      xv_b = self.process_lead(SimpleNamespace(present=True, dRel=bd, vLead=bv, aLeadK=ba, aLeadTau=radarstate.leadOne.aLeadTau))
+      d_obs = (xv_b[:,0] + get_stopped_equivalence_factor(xv_b[:,1])) - (lead_xv_0[:,0] + get_stopped_equivalence_factor(lead_xv_0[:,1]))
+      cost_obs_0 = lead_0_obstacle + d_obs
+      cost_v_0 = np.clip(vx[0] + (xv_b[:,1] - lead_xv_0[:,1]), 0.0, 1e8)
+
     self.yref[:,:] = 0.0
     for i in range(N):
       self.solver.set(i, "yref", self.yref[i])
@@ -418,8 +431,8 @@ class LongitudinalMpc:
     self.params[:,3] = np.copy(self.a_prev)
     self.params[:,4] = t_follow
     self.params[:,5] = LEAD_DANGER_FACTOR
-    self.params[:,6] = lead_0_obstacle
-    self.params[:,7] = vx[0]
+    self.params[:,6] = cost_obs_0
+    self.params[:,7] = cost_v_0
     self.params[:,8] = k_0
     self.params[:,9] = lead_1_obstacle
     self.params[:,10] = vx[1]
