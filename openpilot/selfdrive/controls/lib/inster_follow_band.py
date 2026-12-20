@@ -28,7 +28,7 @@ from openpilot.common.constants import CV
 FOLLOW_BAND = True   # the one switch: False = off (planner and MPC unchanged)
 
 LO, HI = 0.10, 0.20        # core of the window, fraction of d_t below / above
-TLO, THI = 0.10, 0.40      # fade widths below / above the core
+TLO, THI = 0.20, 0.40      # fade widths below / above the core
 TTC_LO, TTC_HI = 5.0, 7.0          # s
 CLOSE_LO, CLOSE_HI = 0.7, 1.5      # m/s closing speed
 ALEAD_LO, ALEAD_HI = -0.8, -0.3    # m/s^2 lead acceleration (aLeadK)

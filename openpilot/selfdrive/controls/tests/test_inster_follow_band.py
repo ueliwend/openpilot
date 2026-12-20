@@ -30,7 +30,7 @@ def settled(r=1.05, n=400):
 def test_constants():
   assert fb.FollowBand(DT).on is fb.FOLLOW_BAND   # the one switch is the default
   assert fb.PULL_K == 0.01 and fb.PULL_MAX == 0.15
-  assert (fb.LO, fb.HI, fb.TLO, fb.THI) == (0.10, 0.20, 0.10, 0.40)
+  assert (fb.LO, fb.HI, fb.TLO, fb.THI) == (0.10, 0.20, 0.20, 0.40)
   assert (fb.FC, fb.ORDER, fb.TW_DOWN_GAP) == (0.1, 2, 1.0)
 
 
@@ -58,7 +58,7 @@ def test_filters_independent_on_each_input():
   assert band.mpc_lead() == (w * band.d_f + (1 - w) * x[0], w * band.v_f + (1 - w) * x[1], w * band.a_f + (1 - w) * x[2])
 
 
-@pytest.mark.parametrize("r, w_gap", [(0.75, 0.0), (0.80, 0.0), (0.85, 0.5), (0.90, 1.0), (1.0, 1.0), (1.20, 1.0), (1.40, 0.5),
+@pytest.mark.parametrize("r, w_gap", [(0.65, 0.0), (0.70, 0.0), (0.80, 0.5), (0.90, 1.0), (1.0, 1.0), (1.20, 1.0), (1.40, 0.5),
                                       (1.60, 0.0), (1.70, 0.0)])
 def test_window(r, w_gap):
   band = settled(r, n=2000)   # 100 s: the low-passed weight has settled
