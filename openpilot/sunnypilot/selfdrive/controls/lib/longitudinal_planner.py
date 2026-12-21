@@ -32,6 +32,11 @@ from openpilot.sunnypilot.selfdrive.controls.lib.free_road_pickup import FreeRoa
 from openpilot.sunnypilot.mapd.motorway_exits import MotorwayExits
 from openpilot.sunnypilot.selfdrive.controls.lib.smart_cruise_control.map_controller import distance_to_point, TO_RADIANS, \
   TARGET_OFFSET
+from openpilot.sunnypilot.selfdrive.controls.lib.model_curve_speed import ModelCurveSpeed
+
+# Curves from the driving model's path (Inster O5, results/2026-12-20_curves): a curve speed per radius (model_curve_speed.py) and
+# the known-distance braking rule replace SCC Vision's curve target (which went through the cruise term at most 0.5 m/s^2)
+MODEL_CURVE_SPEED = True
 
 EventNameSP = custom.OnroadEventSP.EventName
 
@@ -43,6 +48,7 @@ CONFIRM_WINDOW = 20.0     # m: around the point's distance, along the model's pa
 MAP_NEAREST_MAX = 50.0    # m: mapd's path (polyline) must be this close, else its list is not for this road
 
 LongitudinalPlanSource = custom.LongitudinalPlanSP.LongitudinalPlanSource
+VisionState = custom.LongitudinalPlanSP.SmartCruiseControl.VisionState
 
 
 class LongitudinalPlannerSP:
@@ -78,12 +84,20 @@ class LongitudinalPlannerSP:
     self.map_curve_d = 0.
     self.map_curve_kmodel = 0.
     self.map_curve_confirmed = False
+    self.model_curve = ModelCurveSpeed()
 
     # Free-road pick-up (Inster 4A-M): its map gate reads the roundabout list (loaded as for the slowdown) and the exit list
     self.frp = FreeRoadPickup(DT_MDL)
     self.frp_enabled = self.params_sp.get_bool("FreeRoadPickup")
     self.frp_frame = 0
     self.motorway_exits = MotorwayExits()
+
+  def model_curve_replaces_vision(self) -> bool:
+    return MODEL_CURVE_SPEED and self.openpilot_longitudinal
+
+  def model_curve_acting(self) -> bool:
+    """the known-distance rule follows a model-curve target this cycle (braking or holding the curve speed)"""
+    return bool(self.kd.active and self.kd.source == KdSource.modelCurve)
 
   def update_targets(self, sm: messaging.SubMaster, v_ego: float, a_ego: float, v_cruise: float) -> tuple[float, float]:
     CS = sm['carState']
@@ -110,6 +124,8 @@ class LongitudinalPlannerSP:
       LongitudinalPlanSource.sccMap: (self.scc.map.output_v_target, self.scc.map.output_a_target),
       LongitudinalPlanSource.speedLimitAssist: (self.sla.output_v_target, self.sla.output_a_target),
     }
+    if self.model_curve_replaces_vision():
+      del targets[LongitudinalPlanSource.sccVision]   # curves: model_curve_speed.py through the known-distance rule
 
     self.source = min(targets, key=lambda k: targets[k][0])
     self.output_v_target, self.output_a_target = targets[self.source]
@@ -254,8 +270,19 @@ class LongitudinalPlannerSP:
     if rb is not None:
       targets.append(rb)
     map_targets = self._map_curve_targets(sm, v_ego, gps, new_fix, gps_age)
+    model_targets = []
+    if MODEL_CURVE_SPEED and self.scc.vision.enabled:   # the setting "Smart Cruise Control - Vision" switches it
+      md = sm['modelV2']
+      # a new model frame is told by its log time (a harness without it never confirms a curve: no target)
+      lmt = getattr(sm, 'logMonoTime', None)
+      frame_id = lmt.get('modelV2') if isinstance(lmt, dict) else None
+      v_cruise = min(sm['carState'].vCruise, V_CRUISE_MAX) * CV.KPH_TO_MS if hasattr(sm['carState'], 'vCruise') else math.inf
+      model_targets = self.model_curve.update(md.position.x, md.orientationRate.z, md.velocity.x, v_ego, DT_MDL, frame_id, v_cruise)
+    else:
+      self.model_curve.reset()
     if engaged and not gas_override:
       targets += map_targets
+      targets += model_targets
 
     self.kd.update(targets, v_ego, a_prev, others_min, engaged and not gas_override)
     self.roundabout.notify_braking(self.kd.has_candidate and self.kd.source == KdSource.roundabout and self.kd.a_out < 0.0, v_ego)
@@ -295,6 +322,13 @@ class LongitudinalPlannerSP:
     sccVision.maxPredictedLateralAccel = float(self.scc.vision.max_pred_lat_acc)
     sccVision.enabled = self.scc.vision.is_enabled
     sccVision.active = self.scc.vision.is_active
+    if self.model_curve_replaces_vision():
+      # the "SCC-V" mark on the car screen shows the rule that now acts for curves: the model-curve rule braking or holding
+      active = self.model_curve_acting()
+      sccVision.active = active
+      sccVision.state = VisionState.turning if active else (VisionState.enabled if self.scc.vision.is_enabled else VisionState.disabled)
+      sccVision.vTarget = float(self.kd.v_target) if active else 0.0
+      sccVision.aTarget = float(self.kd.a_out) if active else 0.0
     # Map Control
     sccMap = smartCruiseControl.map
     sccMap.state = self.scc.map.state
@@ -376,6 +410,10 @@ class LongitudinalPlannerSP:
     mc.confirmed = self.map_curve_confirmed
     mc.modelCurvature = float(self.map_curve_kmodel)
     mc.points = len(self.map_points)
+    mdc = kd.modelCurve
+    mdc.vTarget = float(self.model_curve.v_target)
+    mdc.distance = float(self.model_curve.distance)
+    mdc.vHere = float(self.model_curve.v_here)
 
     # Free-road pick-up
     fp = longitudinalPlanSP.freeRoadPickup
