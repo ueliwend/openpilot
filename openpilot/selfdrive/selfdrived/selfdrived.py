@@ -32,7 +32,7 @@ from openpilot.sunnypilot import get_sanitize_int_param
 from openpilot.sunnypilot.selfdrive.car.car_specific import CarSpecificEventsSP
 from openpilot.sunnypilot.selfdrive.car.intelligent_cruise_button_management.controller import IntelligentCruiseButtonManagement
 from openpilot.sunnypilot.selfdrive.selfdrived.button_state_tracker import ButtonStateTracker
-from openpilot.sunnypilot.selfdrive.selfdrived.events import EventsSP
+from openpilot.sunnypilot.selfdrive.selfdrived.events import EventsSP, ROAD_EDGE_EXIT_QUIET
 
 REPLAY = "REPLAY" in os.environ
 SIMULATION = "SIMULATION" in os.environ
@@ -650,6 +650,7 @@ class SelfdriveD:
       self.enabled, self.active = self.state_machine.update(self.events)
     if not self.CP.notCar:
       self.mads.update(CS)
+    ROAD_EDGE_EXIT_QUIET.update(self.sm, CS, custom.OnroadEventSP.EventName.laneChangeRoadEdge in self.events_sp.names)  # Inster
     self.update_alerts(CS)
 
     self.button_state_tracker.update(CS)

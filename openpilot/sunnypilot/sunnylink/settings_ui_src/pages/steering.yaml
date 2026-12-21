@@ -262,7 +262,7 @@ sections:
     title: 'Block Lane Change: Road Edge Detection'
     description: 'Blocks lane change when the model sees a road edge on the side you signal. After the edge clears, an auto lane
       change waits 2 s up to 80 km/h; from 100 km/h it waits the set time (at most 2 s), or 0.1 s once the blinker has been on for
-      1.5 s, but never sooner than the set time after the blinker. Before a motorway exit on that side (built-in map of Switzerland and Austria) the road edge alert shows without sound.'
+      1.5 s, but never sooner than the set time after the blinker. Before a motorway exit on that side (built-in map of Switzerland and Austria), and after it while the blinker stays on (up to 400 m past the exit), the road edge alert shows without sound.'
   - key: AutoLaneChangeBsmDelay
     widget: toggle
     title: 'Auto Lane Change: Delay with Blind Spot'

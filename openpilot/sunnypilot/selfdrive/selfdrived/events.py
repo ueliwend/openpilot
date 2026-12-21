@@ -47,13 +47,68 @@ def motorway_exit_on_side(sm: messaging.SubMaster) -> bool:
               (direction == log.LaneChangeDirection.left and lmd.motorwayExitAheadLeft))
 
 
+def _lane_change_side(sm: messaging.SubMaster) -> str | None:
+  direction = sm['modelV2'].meta.laneChangeDirection
+  if direction == log.LaneChangeDirection.left:
+    return 'left'
+  if direction == log.LaneChangeDirection.right:
+    return 'right'
+  return None
+
+
+# Inster (silent edge after the exit, owner 20 Dec 2026 16:38): once the road-edge alert has played without sound for a mapped exit,
+# it stays without sound while the same blinker stays on, ending at the latest POST_EXIT_M past the exit node (a distance, owner
+# 19 Dec 14:16). Case: the lane change into the exit lane is done, the blinker is still on, desire_helper goes back to "pre" and the
+# exit lane's road edge blocks again after the car has passed the exit node (exit flag off). The alert is still shown and the block
+# (modeld) is untouched; nothing new sounds. The latch ends only while the alert is not shown (RELEASE_GAP), so a shown alert never
+# changes its sound, and one alert that stays on past POST_EXIT_M stays quiet to its end; the next road-edge alert after the end
+# sounds as upstream unless the exit flag holds it quiet.
+POST_EXIT_M = 400.0  # m past the mapped exit node (inster-dev results/2026-12-20_silent_edge_after_exit)
+RELEASE_GAP = 20     # cycles (0.2 s) without the road-edge event before the latch may end: AlertManager keeps an alert shown up to
+                     # its duration (0.1 s) after the event drops, and a release inside that tail would switch the sound on
+
+
+class RoadEdgeExitQuiet:
+  """Latch of the silent road-edge alert past a mapped exit; selfdrived calls update() once per cycle (before the alerts)."""
+  def __init__(self):
+    self.odo = 0.0                                                  # m driven since start (vEgo per cycle)
+    self.node_odo: dict[str, float] = {}                            # side -> odometer at that side's exit node (last flagged map message)
+    self.side: str | None = None                                    # side of the latched silent alert, None = not latched
+    self.gap = 0                                                    # cycles since the road-edge event was last on
+
+  def update(self, sm: messaging.SubMaster, CS: car.CarState, road_edge_alert: bool) -> None:
+    self.odo += max(float(CS.vEgo), 0.0) * DT_CTRL
+    self.gap = 0 if road_edge_alert else self.gap + 1
+    if 'liveMapDataSP' in sm.data and sm.updated['liveMapDataSP'] and sm.valid['liveMapDataSP']:
+      lmd = sm['liveMapDataSP']
+      # motorwayExitDistance is the nearer flagged exit of either side: with exits on both sides the window may end early, never late
+      for side, flagged in (('left', lmd.motorwayExitAheadLeft), ('right', lmd.motorwayExitAheadRight)):
+        if flagged:
+          self.node_odo[side] = self.odo + float(lmd.motorwayExitDistance)
+    if road_edge_alert and motorway_exit_on_side(sm):
+      self.side = _lane_change_side(sm)
+    if self.side is not None and self.gap > RELEASE_GAP:
+      # released only between alerts: a sound switched on in the middle of a shown alert would play (soundd plays on a change)
+      blinker = CS.leftBlinker if self.side == 'left' else CS.rightBlinker
+      node = self.node_odo.get(self.side)
+      if not blinker or node is None or self.odo - node > POST_EXIT_M:
+        self.side = None
+
+  def quiet(self, sm: messaging.SubMaster) -> bool:
+    return self.side is not None and 'modelV2' in sm.data and _lane_change_side(sm) == self.side
+
+
+ROAD_EDGE_EXIT_QUIET = RoadEdgeExitQuiet()
+
+
 def lane_change_road_edge_alert(CP: car.CarParams, CS: car.CarState, sm: messaging.SubMaster, metric: bool, soft_disable_time: int,
                                 personality) -> Alert:
+  quiet = motorway_exit_on_side(sm) or ROAD_EDGE_EXIT_QUIET.quiet(sm)
   return Alert(
     "Lane Change Unavailable: Road Edge",
     "",
     AlertStatus.userPrompt, AlertSize.small,
-    Priority.LOW, VisualAlert.none, AudibleAlert.none if motorway_exit_on_side(sm) else AudibleAlert.prompt, 0.1)
+    Priority.LOW, VisualAlert.none, AudibleAlert.none if quiet else AudibleAlert.prompt, 0.1)
 
 
 def speed_limit_adjust_alert(CP: car.CarParams, CS: car.CarState, sm: messaging.SubMaster, metric: bool, soft_disable_time: int, personality) -> Alert:

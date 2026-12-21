@@ -63,7 +63,8 @@ class LaneChangeSettingsLayout(Widget):
                              "an auto lane change waits 2 s up to 80 km/h; from 100 km/h it waits the set time (at most 2 s), " +
                              "or 0.1 s once the blinker has been on for 1.5 s, but never sooner than the set time after the " +
                              "blinker. Before a motorway exit on that side (built-in map " +
-                             "of Switzerland and Austria) the road edge alert shows without sound."),
+                             "of Switzerland and Austria), and after it while the blinker stays on (up to 400 m past " +
+                             "the exit), the road edge alert shows without sound."),
     )
 
     items = [
