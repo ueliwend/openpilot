@@ -28,6 +28,8 @@ from openpilot.sunnypilot.selfdrive.controls.lib.known_distance_brake import Kno
 from openpilot.sunnypilot.selfdrive.controls.lib.roundabout import RoundaboutSlowdown, R_EARTH, fix_usable, position_age, \
   D_STEP as RB_D_STEP, K_CORR as RB_K_CORR, ODO_MAX as RB_ODO_MAX
 from openpilot.sunnypilot.selfdrive.controls.lib.smart_cruise_control import MIN_V as SCC_MIN_V
+from openpilot.sunnypilot.selfdrive.controls.lib.free_road_pickup import FreeRoadPickup
+from openpilot.sunnypilot.mapd.motorway_exits import MotorwayExits
 from openpilot.sunnypilot.selfdrive.controls.lib.smart_cruise_control.map_controller import distance_to_point, TO_RADIANS, \
   TARGET_OFFSET
 
@@ -76,6 +78,12 @@ class LongitudinalPlannerSP:
     self.map_curve_d = 0.
     self.map_curve_kmodel = 0.
     self.map_curve_confirmed = False
+
+    # Free-road pick-up (Inster 4A-M): its map gate reads the roundabout list (loaded as for the slowdown) and the exit list
+    self.frp = FreeRoadPickup(DT_MDL)
+    self.frp_enabled = self.params_sp.get_bool("FreeRoadPickup")
+    self.frp_frame = 0
+    self.motorway_exits = MotorwayExits()
 
   def update_targets(self, sm: messaging.SubMaster, v_ego: float, a_ego: float, v_cruise: float) -> tuple[float, float]:
     CS = sm['carState']
@@ -212,12 +220,25 @@ class LongitudinalPlannerSP:
       self.map_curve_kmodel = km if km is not None else -1.0
     return out
 
+  def update_free_road_pickup(self, sm: messaging.SubMaster, a_model: float, a_e2e: float, v_target: float) -> float:
+    """-> the model term with the free-road pick-up's lift (a_e2e itself while the lift is 0; setting off = today)"""
+    if self.frp_frame % int(PARAMS_UPDATE_PERIOD / DT_MDL) == 0:
+      self.frp_enabled = self.params_sp.get_bool("FreeRoadPickup")
+    self.frp_frame += 1
+    gps, new_fix, gps_age = self._gps(sm)
+    v_ego = float(sm['carState'].vEgo)
+    map_clear = self.frp.map.update(self.roundabout.list, self.motorway_exits, gps, new_fix and fix_usable(gps, gps_age), v_ego)
+    engaged = bool(sm['selfdriveState'].enabled) and self.openpilot_longitudinal
+    known_target = self.kd_output is not None   # the known-distance rule's candidate of the last cycle (it runs after this)
+    return self.frp.update(sm, self.frp_enabled, engaged, a_model, a_e2e, v_target, map_clear, known_target)
+
   def update_known_distance(self, sm: messaging.SubMaster, v_ego: float, a_prev: float, others_min: float) -> float | None:
     """-> this cycle's candidate of the known-distance braking rule, or None (DESIGN.md §3-4)"""
     if self.kd_frame % int(PARAMS_UPDATE_PERIOD / DT_MDL) == 0:
       self.roundabout_enabled = self.params_sp.get_bool("RoundaboutSlowdown")
       # the list (about 1.5 s to build) is loaded in the background, only where it can be used
-      if self.roundabout_enabled and self.openpilot_longitudinal and self.rb_loading is None and not self.roundabout.list.loaded:
+      if (self.roundabout_enabled or self.frp_enabled) and self.openpilot_longitudinal and self.rb_loading is None and \
+         not self.roundabout.list.loaded:
         self.rb_loading = threading.Thread(target=self.roundabout.list.load, name="roundabout-list", daemon=True)
         self.rb_loading.start()
     self.kd_frame += 1
@@ -355,6 +376,21 @@ class LongitudinalPlannerSP:
     mc.confirmed = self.map_curve_confirmed
     mc.modelCurvature = float(self.map_curve_kmodel)
     mc.points = len(self.map_points)
+
+    # Free-road pick-up
+    fp = longitudinalPlanSP.freeRoadPickup
+    f = self.frp
+    fp.enabled = self.frp_enabled
+    fp.open = f.open
+    fp.closedGates = f.closed
+    fp.w = float(f.w)
+    fp.extra = float(f.extra)
+    fp.aMax = float(f.a_max)
+    fp.aProfile = float(f.a_p)
+    fp.consent = float(f.consent)
+    fp.mapKnown = f.map.known
+    fp.roundaboutAhead = f.map.roundabout
+    fp.exitAhead = f.map.exit
 
     # E2E Alerts
     e2eAlerts = longitudinalPlanSP.e2eAlerts

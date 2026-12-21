@@ -36,6 +36,12 @@ sections:
     description: "Adds a small push on top of sunnypilot's own acceleration, stronger in Aggressive and gentler in Relaxed. Eases off in curves and when sunnypilot slows or stops. Never goes past your set speed, and lead-car following still comes first."
     enablement:
     - $ref: '#/macros/longitudinal'
+  - key: FreeRoadPickup
+    widget: toggle
+    title: Free-Road Pick-Up
+    description: "When the road ahead is free, picks up speed toward your set speed more briskly than the driving model alone: gently when rolling off (0.4 m/s²), rising smoothly to 1.2 m/s² at 35 km/h and above (less above about 100 km/h, where the car cannot give more), easing into the set speed without overshoot. Acts only while no car has been ahead for 5 s, the model does not want to slow or stop, no curve is ahead, and no roundabout or motorway exit of the built-in map (Switzerland, Austria; elsewhere there is no map check) is ahead; needs a good GPS position. Traffic lights, junctions and crossings are not on the map: watch for them yourself. Off: acceleration as before."
+    enablement:
+    - $ref: '#/macros/longitudinal'
   - key: IntelligentCruiseButtonManagement
     widget: toggle
     title: Intelligent Cruise Button Management (ICBM) (Alpha)

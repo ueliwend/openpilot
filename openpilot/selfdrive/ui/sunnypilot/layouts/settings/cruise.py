@@ -70,6 +70,11 @@ class CruiseLayout(Widget):
                      "Eases off in curves and when sunnypilot slows or stops. Never goes past your set speed, and lead-car following still comes first."),
       param="AccelBoostSP")
 
+    self.free_road_pickup_toggle = toggle_item_sp(
+      title=tr("Free-Road Pick-Up"),
+      description=tr("When the road ahead is free, picks up speed toward your set speed more briskly than the driving model alone: gently when rolling off (0.4 m/s²), rising smoothly to 1.2 m/s² at 35 km/h and above (less above about 100 km/h, where the car cannot give more), easing into the set speed without overshoot. Acts only while no car has been ahead for 5 s, the model does not want to slow or stop, no curve is ahead, and no roundabout or motorway exit of the built-in map (Switzerland, Austria; elsewhere there is no map check) is ahead; needs a good GPS position. Traffic lights, junctions and crossings are not on the map: watch for them yourself. Off: acceleration as before."),
+      param="FreeRoadPickup")
+
     self.custom_acc_toggle = toggle_item_sp(
       title=tr("Custom ACC Speed Increments"),
       description="",
@@ -109,6 +114,7 @@ class CruiseLayout(Widget):
       self.scc_m_toggle,
       self.roundabout_toggle,
       self.accel_boost_toggle,
+      self.free_road_pickup_toggle,
       self.custom_acc_toggle,
       self.custom_acc_short_increment,
       self.custom_acc_long_increment,
@@ -164,6 +170,7 @@ class CruiseLayout(Widget):
           self.icbm_toggle.show_description(True)
 
       self.accel_boost_toggle.action_item.set_enabled(has_long)
+      self.free_road_pickup_toggle.action_item.set_enabled(has_long)
       self.roundabout_toggle.action_item.set_enabled(has_long)
 
       if has_long or has_icbm:
@@ -184,6 +191,7 @@ class CruiseLayout(Widget):
       has_icbm = has_long = False
       self.icbm_toggle.action_item.set_enabled(False)
       self.accel_boost_toggle.action_item.set_enabled(False)
+      self.free_road_pickup_toggle.action_item.set_enabled(False)
       self.roundabout_toggle.action_item.set_enabled(False)
       self.icbm_toggle.set_description(tr(ONROAD_ONLY_DESCRIPTION))
 

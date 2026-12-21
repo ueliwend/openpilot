@@ -306,6 +306,7 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"SmartCruiseControlMap", {PERSISTENT | BACKUP, BOOL, "1"}},  // on by default since 22 Nov 2026 (owner; was off); filled only when unset; removed where openpilot longitudinal is off
     {"SmartCruiseControlVision", {PERSISTENT | BACKUP, BOOL, "1"}},  // on by default since 22 Nov 2026 (owner; was off); filled only when unset; removed where openpilot longitudinal is off
     {"RoundaboutSlowdown", {PERSISTENT | BACKUP, BOOL, "1"}},  // Inster option 1A (offline build 17 Dec 2026, not validated on the car); filled only when unset; removed where openpilot longitudinal is off
+    {"FreeRoadPickup", {PERSISTENT | BACKUP, BOOL, "1"}},  // Inster option 4A-M (offline build 21 Dec 2026, not validated on the car)
 
     // Torque lateral control custom params
     {"CustomTorqueParams", {PERSISTENT | BACKUP , BOOL}},

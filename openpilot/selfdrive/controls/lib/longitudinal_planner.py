@@ -144,9 +144,12 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     self.a_cruise = get_cruise_accel(v_cruise, v_ego, self.a_cruise, self.dt, a_cruise_min)
     cruise_should_stop = should_stop(v_ego, self.a_cruise)
 
+    a_model = output_a_target_e2e
     output_a_target_e2e = self.accel_boost.update(sm, output_a_target_e2e, output_a_target_mpc, self.a_cruise)
+    output_a_target_e2e = LongitudinalPlannerSP.update_free_road_pickup(self, sm, a_model, output_a_target_e2e, v_cruise)
 
-    a_min_today = min(output_a_target_mpc, self.a_cruise, output_a_target_e2e)  # the known-distance rule sees today's min
+    a_min_today = min(output_a_target_mpc, self.a_cruise, output_a_target_e2e)  # the known-distance rule sees the others' min
+                                                                                 # (incl. the free-road pick-up's lift: its hand-over)
     if self.follow_band.on:
       a_terms = self.follow_band.blend(output_a_target_mpc, output_a_target_e2e)
       # the band's term replaces the lead / model terms (source: the one of the two that was lower)

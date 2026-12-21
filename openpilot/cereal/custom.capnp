@@ -207,6 +207,7 @@ struct LongitudinalPlanSP @0xf35cc4560bbf6ec2 {
   events @6 :List(OnroadEventSP.Event);
   e2eAlerts @7 :E2eAlerts;
   knownDistance @8 :KnownDistanceBrake;
+  freeRoadPickup @9 :FreeRoadPickup;
 
   deprecated :group {
     dec @0 :DynamicExperimentalControlDEPRECATED;
@@ -312,6 +313,23 @@ struct LongitudinalPlanSP @0xf35cc4560bbf6ec2 {
   struct E2eAlerts {
     greenLightAlert @0 :Bool;
     leadDepartAlert @1 :Bool;
+  }
+
+  struct FreeRoadPickup {      # Inster 4A-M (sunnypilot/selfdrive/controls/lib/free_road_pickup.py)
+    enabled @0 :Bool;          # setting FreeRoadPickup
+    open @1 :Bool;             # every gate has held for T_DWELL (1 s)
+    closedGates @2 :UInt16;    # bit set = gate closed: 0 setting off, 1 not engaged, 2 gas, 3 speed band, 4 target speed reached,
+                               # 5 lead in the last 5 s, 6 brake-press probability, 7 model request, 8 model's planned speed,
+                               # 9 curve ahead, 10 map (roundabout / exit ahead or not known), 11 shouldStop,
+                               # 12 known-distance target (roundabout / map curve) last cycle
+    w @3 :Float32;             # 0..1 ramp
+    extra @4 :Float32;         # m/s^2 added to the model term
+    aMax @5 :Float32;          # m/s^2 profile ceiling at this speed (owner's profile capped by what the car can deliver)
+    aProfile @6 :Float32;      # m/s^2 profile toward the target speed
+    consent @7 :Float32;       # 0..1 from the model's request
+    mapKnown @8 :Bool;         # position and lists usable
+    roundaboutAhead @9 :Bool;  # on a mapped roundabout approach line
+    exitAhead @10 :Bool;       # within a mapped motorway exit's window
   }
 
   # Inster: braking for targets at a known distance (option 2A) and the roundabout slowdown (option 1A)
