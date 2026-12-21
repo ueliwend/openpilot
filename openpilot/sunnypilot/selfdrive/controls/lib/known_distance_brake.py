@@ -43,6 +43,7 @@ class KdSource:
   none = 0
   roundabout = 1
   mapCurve = 2
+  modelCurve = 3   # curve speed from the driving model's path (model_curve_speed.py)
 
 
 @dataclass
