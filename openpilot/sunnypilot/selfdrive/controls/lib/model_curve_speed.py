@@ -86,6 +86,8 @@ class ModelCurveSpeed:
     self.t += dt
     self.odo += max(0.0, v_ego) * dt
     self.v_target = self.distance = self.v_here = 0.0
+    # Python lists: the planner passes capnp list readers, which pycapnp 2.1.0 cannot slice (TypeError, plannerd crash; 22 Dec 2026)
+    xs, rates, vels = list(xs), list(rates), list(vels)
     n = min(len(xs), len(rates), len(vels))
     if n == 0:
       self.hist.clear()

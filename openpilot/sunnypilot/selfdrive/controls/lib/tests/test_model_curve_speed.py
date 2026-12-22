@@ -270,6 +270,27 @@ def test_planner_model_curve_candidate(planner):
   assert planner.model_curve.v_target == pytest.approx(M.curve_speed(1 / 40.0))
 
 
+def test_planner_model_curve_with_capnp_readers(planner):
+  """the car's SubMaster gives modelV2 as a capnp reader (decoded from bytes); its lists do not slice in pycapnp 2.1.0. The planner
+  must run on them and give the same result as on Python lists (22 Dec 2026: push 10 raised TypeError here, plannerd crash)"""
+  from openpilot.cereal import log
+  import openpilot.cereal.messaging as messaging
+  planner.scc.vision.enabled = True
+  outs = []
+  for i in range(30):
+    sm = make_sm(planner, i, 14.0, 70.0 - 14.0 * DT * i)
+    m = messaging.new_message('modelV2')
+    m.modelV2.position.x = sm['modelV2'].position.x
+    m.modelV2.orientationRate.z = sm['modelV2'].orientationRate.z
+    m.modelV2.velocity.x = sm['modelV2'].velocity.x
+    with log.Event.from_bytes(m.to_bytes()) as ev:
+      sm['modelV2'] = ev.modelV2
+      outs.append(planner.update_known_distance(sm, 14.0, 0.0, 0.0))
+  assert outs[-1] is not None and outs[-1] < 0.0
+  assert planner.kd.source == KdSource.modelCurve
+  assert planner.model_curve.v_target == pytest.approx(M.curve_speed(1 / 40.0), rel=1e-5)   # float32 in the message
+
+
 def test_planner_setting_off_no_model_curve(planner):
   planner.scc.vision.enabled = False
   out = None
