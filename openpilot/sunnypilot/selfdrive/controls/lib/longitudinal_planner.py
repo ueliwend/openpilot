@@ -6,7 +6,6 @@ See the LICENSE.md file in the root directory for more details.
 """
 
 import math
-import threading
 
 from openpilot.cereal import messaging, custom
 from opendbc.car import structs
@@ -26,7 +25,7 @@ from openpilot.sunnypilot.selfdrive.selfdrived.events import EventsSP
 from openpilot.sunnypilot.models.helpers import get_active_bundle
 from openpilot.sunnypilot.selfdrive.controls.lib.known_distance_brake import KnownDistanceBrake, Target, KdSource, A_COMF
 from openpilot.sunnypilot.selfdrive.controls.lib.roundabout import RoundaboutSlowdown, R_EARTH, fix_usable, position_age, \
-  D_STEP as RB_D_STEP, K_CORR as RB_K_CORR, ODO_MAX as RB_ODO_MAX
+  D_STEP as RB_D_STEP, K_CORR as RB_K_CORR, ODO_MAX as RB_ODO_MAX, LOAD_BUDGET as RB_LOAD_BUDGET
 from openpilot.sunnypilot.selfdrive.controls.lib.smart_cruise_control import MIN_V as SCC_MIN_V
 from openpilot.sunnypilot.selfdrive.controls.lib.free_road_pickup import FreeRoadPickup
 from openpilot.sunnypilot.mapd.motorway_exits import MotorwayExits
@@ -79,7 +78,6 @@ class LongitudinalPlannerSP:
     self.map_points = {}      # key -> [v_target, distance to the point along mapd's path, confirmed]
     self.map_passed = set()   # keys of points the car has passed
     self.map_odo_no_fix = 0.0  # m driven since the last usable fix (review round 3, R3-S2)
-    self.rb_loading = None
     self.map_curve_v = 0.
     self.map_curve_d = 0.
     self.map_curve_kmodel = 0.
@@ -252,12 +250,12 @@ class LongitudinalPlannerSP:
     """-> this cycle's candidate of the known-distance braking rule, or None (DESIGN.md §3-4)"""
     if self.kd_frame % int(PARAMS_UPDATE_PERIOD / DT_MDL) == 0:
       self.roundabout_enabled = self.params_sp.get_bool("RoundaboutSlowdown")
-      # the list (about 1.5 s to build) is loaded in the background, only where it can be used
-      if (self.roundabout_enabled or self.frp_enabled) and self.openpilot_longitudinal and self.rb_loading is None and \
-         not self.roundabout.list.loaded:
-        self.rb_loading = threading.Thread(target=self.roundabout.list.load, name="roundabout-list", daemon=True)
-        self.rb_loading.start()
     self.kd_frame += 1
+    # the list is loaded only where it can be used, in slices of about LOAD_BUDGET per cycle (no thread: plannerd runs
+    # SCHED_FIFO on one core, a thread it starts inherits that and held this loop for the whole ~6 s load on the car); until it
+    # is loaded the roundabout rule is off (state unavailable), as before
+    if (self.roundabout_enabled or self.frp_enabled) and self.openpilot_longitudinal:
+      self.roundabout.list.load_step(RB_LOAD_BUDGET)
 
     cc = sm['carControl']
     gas_override = bool(cc.cruiseControl.override or sm['carState'].gasPressed)
@@ -266,7 +264,8 @@ class LongitudinalPlannerSP:
     self.gps_new_fix = new_fix
 
     targets = []
-    rb = self.roundabout.update(self.roundabout_enabled, engaged, gps, new_fix, gps_age, v_ego, gas_override)
+    rb = self.roundabout.update(self.roundabout_enabled, engaged, gps, new_fix, gps_age, v_ego, gas_override,
+                                float(sm['carState'].aEgo))
     if rb is not None:
       targets.append(rb)
     map_targets = self._map_curve_targets(sm, v_ego, gps, new_fix, gps_age)
@@ -378,7 +377,7 @@ class LongitudinalPlannerSP:
     kd.targets = len(k.states)
     rb = kd.roundabout
     r = self.roundabout
-    rb.state = r.state
+    rb.state = r.state_out
     rb.enabled = r.enabled
     rb.listLoaded = r.list.loaded
     rb.listVersion = r.list.version
@@ -404,6 +403,8 @@ class LongitudinalPlannerSP:
     rb.messageGiveWay = r.event
     rb.messageEnded = r.event_ended
     rb.endReason = r.end_reason
+    rb.pauses = r.pauses
+    rb.releaseNeed = float(r.release_need)
     mc = kd.mapCurve
     mc.vTarget = float(self.map_curve_v)
     mc.distance = float(self.map_curve_d)

@@ -12,13 +12,18 @@ Design: inster-dev results/2026-12-16_long_pkg1_roundabout/DESIGN.md §4-5. Offl
 import json
 import math
 import os
+import re
 import struct
 import sys
+import time
 import zlib
 from array import array
 
+import numpy as np
+
 from openpilot.common.constants import CV
-from openpilot.sunnypilot.selfdrive.controls.lib.known_distance_brake import Target, KdSource, required_decel_fade
+from openpilot.sunnypilot.selfdrive.controls.lib.known_distance_brake import Target, KdSource, required_decel_fade, required_decel, \
+  A_COMF, SNAP
 
 LIST_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "mapd", "roundabouts", "roundabouts.bin")
 LIST_FORMAT = "inster-roundabouts/2"
@@ -72,8 +77,82 @@ ODO_MAX = 200.0         # m: an active slowdown is carried by wheel speed at mos
 RING_MARGIN = 12.0      # m: inside ring radius + this = still in the ring
 RING_EXTRA = 30.0       # m: ring hold ends at the latest after circumference + this (odometry)
 T_MSG = 8.0             # s: the message comes at the latest this long before the line (or when braking starts)
+# gas = pause, not end (owner 18 Dec, missed roundabout e9 16:32 and f4 608 m: inster-dev results/2026-12-22_roundabout_gas_rearm).
+# While the gas is pressed the slowdown pauses (no target; the match and the distance are kept up). At the release it goes on for
+# the same roundabout if the line is still ahead and the braking rule, starting now, would not be late: its own late test (the
+# constant deceleration to V_LINE over the distance left after the actuator delay and the S-shaped ramp-in to the normal cap from
+# the car's acceleration at the release) stays within A_RESUME_MAX, below the late threshold A_COMF; a press begun inside the
+# braking phase or within D_HOLD of the line resumes only if released more than D_HOLD before the line (else: the driver decides).
+# Bench (inster-dev results/2026-12-22_roundabout_gas_rearm): this test resumes 740 of 1973 presses with one late-cap braking (1.31
+# m/s^2); the fade need without delay and ramp at 1.0 resumed 807 with 55 (up to 1.5).
+A_RESUME_MAX = 1.0      # m/s^2: largest late-test need at the release for the slowdown to go on (late = above A_COMF)
+T_RESUME_DELAY = 0.5    # s: actuator delay counted in that test (the braking rule uses CarParams.longitudinalActuatorDelay)
 CELL_DEG = 0.01         # grid of the spatial index
 R_EARTH = 6378137.0
+# loading the list (owner 18 Dec: it must not stop the planner): in slices inside the planner loop, no thread (plannerd runs
+# SCHED_FIFO on one core: a thread it starts inherits that and held the loop for the whole ~6 s load on the car)
+LOAD_BUDGET = 0.005     # s of slices per planner cycle (at least one slice)
+LOAD_BLOCK_PTS = 1024   # points per slice of the geometry
+LOAD_INFLATE_IN = 65536  # compressed bytes per slice of the decompression
+LOAD_JSON_ITEMS = 1000  # elements of the header's lists per slice
+
+_JSON = json.JSONDecoder()
+_WS = re.compile(r"[ \t\n\r]*")
+
+
+def _parse_object(s: str, out: dict):
+  """generator: the JSON object in s into the dict out, the elements of its top-level lists in slices of LOAD_JSON_ITEMS
+  (json's own decoder for every key, value and element: the same result as json.loads, which takes the header in one go)"""
+  ws = _WS.match
+  i = ws(s, 0).end()
+  if s[i:i + 1] != "{":
+    raise ValueError("header")
+  i = ws(s, i + 1).end()
+  if s[i:i + 1] == "}":
+    i += 1
+  else:
+    while True:
+      key, i = _JSON.raw_decode(s, i)
+      if not isinstance(key, str):
+        raise ValueError("header")
+      i = ws(s, i).end()
+      if s[i:i + 1] != ":":
+        raise ValueError("header")
+      i = ws(s, i + 1).end()
+      if s[i:i + 1] == "[":
+        val = []
+        i = ws(s, i + 1).end()
+        if s[i:i + 1] == "]":
+          i += 1
+        else:
+          while True:
+            v, i = _JSON.raw_decode(s, i)
+            val.append(v)
+            if len(val) % LOAD_JSON_ITEMS == 0:
+              yield
+            i = ws(s, i).end()
+            c = s[i:i + 1]
+            if c == ",":
+              i = ws(s, i + 1).end()
+            elif c == "]":
+              i += 1
+              break
+            else:
+              raise ValueError("header")
+      else:
+        val, i = _JSON.raw_decode(s, i)
+      out[key] = val
+      i = ws(s, i).end()
+      c = s[i:i + 1]
+      if c == ",":
+        i = ws(s, i + 1).end()
+      elif c == "}":
+        i += 1
+        break
+      else:
+        raise ValueError("header")
+  if ws(s, i).end() != len(s):
+    raise ValueError("header")
 
 
 class RbState:
@@ -84,6 +163,7 @@ class RbState:
   overridden = 4
   unavailable = 5
   confirming = 6
+  paused = 7         # gas pressed during the approach: no target until the release decides (published only, see state_out)
 
 
 class RbEnd:
@@ -95,6 +175,7 @@ class RbEnd:
   jump = 5
   fastRoadNear = 6   # not used since review round 2 (flag 2 only blocks new matches)
   disabled = 7
+  gasNoResume = 8    # released too near the line or too fast for the normal braking (A_RESUME_MAX, D_HOLD): the driver decides
 
 
 def fix_usable(gps, gps_age: float) -> bool:
@@ -120,86 +201,168 @@ def _angle_diff(a, b):
 class RoundaboutList:
   """Compact storage (flat arrays): points lat / lon, distance to the ring node per point, owning line per point,
   neighbour flag per segment; per line: first point, ring, class; per ring: centre, radius; grid cell -> segment starts.
-  load() may run in a background thread; `loaded` becomes True only when everything is built."""
+  The planner loads it in slices (load_step, a few ms per cycle; no thread); load() builds it at once (tests, tools).
+  `loaded` becomes True only when everything is built; the result is the same as the former one-piece loop (same arithmetic,
+  same order: inster-dev results/2026-12-22_roundabout_gas_rearm, equivalence check on the shipped list)."""
   def __init__(self, path: str = LIST_PATH, load: bool = True):
     self.path = path
     self.loaded = False
     self.failed = False
     self.version = ""
     self.n_entries = 0
+    self._steps = None
     if load:
       self.load()
 
   def load(self) -> None:
+    """the whole list at once"""
+    while self.load_step(math.inf):
+      pass
+
+  def load_step(self, budget_s: float = LOAD_BUDGET) -> bool:
+    """slices of the load for about budget_s (at least one slice) -> True while it is not finished (loaded or failed)"""
+    if self.loaded or self.failed:
+      return False
+    if self._steps is None:
+      self._steps = self._load_steps()
+    t_end = time.monotonic() + budget_s
+    for _ in self._steps:
+      if time.monotonic() >= t_end:
+        return True
+    self._steps = None
+    return False
+
+  def _load_steps(self):
+    """generator: one slice of the load per step. Any error (also memory) leaves the list not loaded and `failed` (the rule
+    stays unavailable for this plannerd run); it never reaches the planner loop."""
     try:
-      with open(self.path, "rb") as f:
-        raw = zlib.decompress(f.read())
-      if raw[:4] != b"IRB2":
-        raise ValueError("format")
-      hlen = struct.unpack("<I", raw[4:8])[0]
-      header = json.loads(raw[8:8 + hlen])
-      if header.get("format") != LIST_FORMAT:
-        raise ValueError("format")
-      n = sum(e[2] for e in header["entries"])
-      o = 8 + hlen
-      lat_i, lon_i = array("i"), array("i")
-      lat_i.frombytes(raw[o:o + 4 * n])
-      lon_i.frombytes(raw[o + 4 * n:o + 8 * n])
-      flag = raw[o + 8 * n:o + 9 * n]
-      if len(flag) != n:
-        raise ValueError("length")
-      del raw
-      if sys.byteorder != "little":
-        lat_i.byteswap()
-        lon_i.byteswap()
-    except (OSError, ValueError, KeyError, TypeError, IndexError, struct.error, zlib.error):
+      yield from self._build()
+    except Exception:
       self.failed = True
-      return
-    try:
-      src = header.get("source", {})
-      version = "%s %s" % (src.get("release", "?"), str(src.get("roads_dat_sha256", ""))[:12])
-      ring_lat = array("d", (r[0] / 1e6 for r in header["rings"]))
-      ring_lon = array("d", (r[1] / 1e6 for r in header["rings"]))
-      ring_r = array("f", (r[2] / 10.0 for r in header["rings"]))
-      lat = array("d", (x / 1e6 for x in lat_i))
-      lon = array("d", (x / 1e6 for x in lon_i))
-      del lat_i, lon_i
-      rem, owner = array("f", bytes(4 * n)), array("i", bytes(4 * n))
-      first, ring_of, cls_of = array("i"), array("i"), []
-      classes = {}
-      grid = {}
-      i0 = 0
-      for ei, (ring, cls, npts, _junctions) in enumerate(header["entries"]):
-        first.append(i0)
+
+  def _build(self):
+    with open(self.path, "rb") as f:
+      comp = f.read()
+    yield
+    z = zlib.decompressobj()
+    raw = bytearray()
+    for o in range(0, len(comp), LOAD_INFLATE_IN):
+      raw += z.decompress(comp[o:o + LOAD_INFLATE_IN])
+      yield
+    raw += z.flush()
+    if not z.eof:
+      raise ValueError("truncated")
+    del comp
+    if raw[:4] != b"IRB2":
+      raise ValueError("format")
+    hlen = struct.unpack("<I", raw[4:8])[0]
+    header = {}
+    yield from _parse_object(bytes(raw[8:8 + hlen]).decode(), header)
+    if header.get("format") != LIST_FORMAT:
+      raise ValueError("format")
+    entries = header["entries"]
+    n = sum(e[2] for e in entries)
+    o = 8 + hlen
+    flag = raw[o + 8 * n:o + 9 * n]
+    if len(flag) != n:
+      raise ValueError("length")
+    lat_i = np.frombuffer(raw, dtype="<i4", count=n, offset=o)
+    lon_i = np.frombuffer(raw, dtype="<i4", count=n, offset=o + 4 * n)
+    src = header.get("source", {})
+    version = "%s %s" % (src.get("release", "?"), str(src.get("roads_dat_sha256", ""))[:12])
+    rings = header["rings"]
+    yield
+    ring_lat = array("d", (r[0] / 1e6 for r in rings))
+    yield
+    ring_lon = array("d", (r[1] / 1e6 for r in rings))
+    yield
+    ring_r = array("f", (r[2] / 10.0 for r in rings))
+    yield
+    lat, lon, rem, owner = array("d"), array("d"), array("f"), array("i")
+    first, ring_of, cls_of = array("i"), array("i"), []
+    classes = {}
+    grid = {}
+    ne = len(entries)
+    e0 = i0 = 0
+    while e0 < ne:
+      # one block of whole lines, about LOAD_BLOCK_PTS points
+      e1, p1, starts = e0, i0, []
+      while e1 < ne and (e1 == e0 or p1 - i0 < LOAD_BLOCK_PTS):
+        ring, cls, npts, _junctions = entries[e1]
+        first.append(p1)
         ring_of.append(ring)
         cls_of.append(classes.setdefault(cls, cls))
-        acc = 0.0
-        owner[i0 + npts - 1] = ei
-        for k in range(npts - 2, -1, -1):
-          g = i0 + k
-          owner[g] = ei
-          x, y = _xy(lat[g], lon[g], lat[g + 1], lon[g + 1])
-          acc += math.hypot(x, y)
-          rem[g] = acc
-          la0, la1 = (lat[g], lat[g + 1]) if lat[g] <= lat[g + 1] else (lat[g + 1], lat[g])
-          lo0, lo1 = (lon[g], lon[g + 1]) if lon[g] <= lon[g + 1] else (lon[g + 1], lon[g])
-          for i in range(math.floor((la0 - 0.0002) / CELL_DEG), math.floor((la1 + 0.0002) / CELL_DEG) + 1):
-            for j in range(math.floor((lo0 - 0.0003) / CELL_DEG), math.floor((lo1 + 0.0003) / CELL_DEG) + 1):
-              cell = grid.get((i, j))
-              if cell is None:
-                cell = grid[(i, j)] = array("i")
-              cell.append(g)
-        i0 += npts
-    except (KeyError, TypeError, ValueError, IndexError):
-      self.failed = True
-      return
+        starts.append(p1)
+        p1 += npts
+        e1 += 1
+      starts.append(p1)
+      la, lo, re, ow = self._block(lat_i, lon_i, grid, e0, starts)
+      lat.frombytes(la.tobytes())
+      lon.frombytes(lo.tobytes())
+      rem.frombytes(re.tobytes())
+      owner.frombytes(ow.tobytes())
+      e0, i0 = e1, p1
+      yield
     first.append(i0)
+    if i0 != n:
+      raise ValueError("length")
     self.version = version
     self.ring_lat, self.ring_lon, self.ring_r = ring_lat, ring_lon, ring_r
     self.lat, self.lon, self.rem, self.owner, self.flag = lat, lon, rem, owner, bytes(flag)
     self.first, self.ring_of, self.cls_of, self.grid = first, ring_of, cls_of, grid
     self.n_entries = len(ring_of)
     self.loaded = True
+
+  @staticmethod
+  def _block(lat_i, lon_i, grid, e0, starts):
+    """lines e0.. with first points starts[:-1] (starts[-1] = end) -> the block's lat, lon (degrees), distance to the ring node
+    along the line (summed from the line's end, in that order, stored as float32) and owning line per point; adds the grid
+    cells each segment touches. Same arithmetic as math.radians / math.cos / math.hypot per point (bit for bit on the shipped
+    list, see the class docstring)."""
+    p0, p1 = starts[0], starts[-1]
+    lat, lon = lat_i[p0:p1] / 1e6, lon_i[p0:p1] / 1e6
+    npts = np.diff(np.asarray(starts))
+    owner = np.repeat(np.arange(e0, e0 + len(npts), dtype=np.int32), npts)
+    rem = np.zeros(p1 - p0, dtype=np.float32)
+    # segments g -> g + 1 inside a line (not from a line's last point); g relative to p0
+    is_seg = np.ones(p1 - p0, dtype=bool)
+    is_seg[np.asarray(starts[1:]) - 1 - p0] = False
+    g = np.flatnonzero(is_seg)
+    la, lo, la1, lo1 = lat[g], lon[g], lat[g + 1], lon[g + 1]
+    k = np.cos(np.radians(la))
+    seg = np.hypot(R_EARTH * np.radians(lo1 - lo) * k, R_EARTH * np.radians(la1 - la))
+    # distance to the line's end, accumulated from the end backwards (the former loop's order); the last point keeps 0
+    pos = 0
+    for a, b in zip(starts[:-1], starts[1:], strict=True):
+      m = b - a - 1
+      if m > 0:
+        rem[a - p0:b - 1 - p0] = np.cumsum(seg[pos:pos + m][::-1])[::-1]
+      pos += m
+    # grid cells: rows / columns of the segment's box (+- 0.0002 deg lat, 0.0003 deg lon); per cell the segment starts in the
+    # former loop's order (lines ascending, inside a line from its end backwards)
+    lmin, lmax = np.minimum(la, la1), np.maximum(la, la1)
+    omin, omax = np.minimum(lo, lo1), np.maximum(lo, lo1)
+    ia, ib = np.floor((lmin - 0.0002) / CELL_DEG).astype(np.int64), np.floor((lmax + 0.0002) / CELL_DEG).astype(np.int64)
+    ja, jb = np.floor((omin - 0.0003) / CELL_DEG).astype(np.int64), np.floor((omax + 0.0003) / CELL_DEG).astype(np.int64)
+    nj = jb - ja + 1
+    cnt = (ib - ia + 1) * nj
+    rep = np.repeat(np.arange(len(g)), cnt)
+    q = np.arange(len(rep)) - np.repeat(np.cumsum(cnt) - cnt, cnt)
+    ci = ia[rep] + q // nj[rep]
+    cj = ja[rep] + q % nj[rep]
+    gg = g + p0                                       # global segment start
+    rank = (owner[g].astype(np.int64) << 32) - gg     # processing rank: its line, then from the line's end backwards
+    order = np.lexsort((rank[rep], cj, ci))
+    ci, cj, gv = ci[order], cj[order], gg[rep[order]].astype(np.int32)
+    cut = np.flatnonzero((np.diff(ci) != 0) | (np.diff(cj) != 0)) + 1
+    bounds = np.concatenate(([0], cut, [len(gv)]))
+    for a, b in zip(bounds[:-1], bounds[1:], strict=True):
+      key = (int(ci[a]), int(cj[a]))
+      cell = grid.get(key)
+      if cell is None:
+        cell = grid[key] = array("i")
+      cell.frombytes(gv[a:b].tobytes())
+    return lat, lon, rem, owner
 
   def ring(self, ri):
     return self.ring_lat[ri], self.ring_lon[ri], self.ring_r[ri]
@@ -252,7 +415,6 @@ class RoundaboutSlowdown:
     self.ambiguous = False
     self.flag = 0
     self.d_fix = 0.0
-    self.gas_held = False      # the gas pedal has been pressed without a break since before the current match
     self.gas_now = False       # the gas pedal (or openpilot's override) this cycle
     self._reset_match()
 
@@ -269,6 +431,15 @@ class RoundaboutSlowdown:
     self.ring_v0 = V_LINE      # where the ring's rise starts: the speed at the line, within V_LINE .. V_RING
     self.announced = False
     self.braking = False
+    self.paused = False        # the gas is pressed: the slowdown pauses (published as state paused)
+    self.pause_in_braking = False  # the current press began inside the braking phase or within D_HOLD of the line
+    self.pauses = 0            # presses that paused this roundabout's slowdown
+    self.release_need = 0.0    # m/s^2: the late-test need at the last release (A_RESUME_MAX decides)
+
+  @property
+  def state_out(self) -> int:
+    """the published state: paused while the gas holds the slowdown, else the state"""
+    return RbState.paused if self.paused else self.state
 
   def _end(self, reason, state=RbState.idle):
     if self.announced and reason in (RbEnd.positionLost, RbEnd.jump):
@@ -296,7 +467,7 @@ class RoundaboutSlowdown:
       self.event = True
 
   def update(self, enabled: bool, engaged: bool, gps, new_fix: bool, gps_age: float, v_ego: float,
-             gas_override: bool) -> Target | None:
+             gas_override: bool, a_ego: float = 0.0) -> Target | None:
     """-> the roundabout target for the braking rule, or None"""
     self.event = self.event_ended = self.jump = self.ambiguous = False
     self.gas_now = bool(gas_override)
@@ -305,13 +476,6 @@ class RoundaboutSlowdown:
     self.gps_accuracy = float(gps.verticalAccuracy)   # logged as gpsAccuracy: the VDOP the gate uses
     step = max(0.0, v_ego) * self.dt
     self.odo += step
-    # a press that began before the roundabout was matched is no answer to its slowdown (replay 17 Dec: the owner often
-    # drives with the gas pressed while engaged; the match then latched the override and the slowdown never came)
-    if not gas_override:
-      self.gas_held = False
-    elif self.state not in (RbState.confirming, RbState.approach, RbState.ring):
-      self.gas_held = True
-
     if not self.list.loaded:
       self.state = RbState.unavailable
       return None
@@ -330,14 +494,23 @@ class RoundaboutSlowdown:
       self.distance -= step
       self.odo_no_fix += step
 
-    # gas: overrides at once, sticky for this roundabout. A press held since before the match (gas_held above) overrides only
-    # once braking would be due or in the ring: released before that point, the slowdown comes as usual; held through it, the
-    # driver has overridden the slowdown (no late hard braking and no braking in the ring after a late release; review round 1)
-    if gas_override and self.state in (RbState.confirming, RbState.approach, RbState.ring) and \
-       (not self.gas_held or self.state == RbState.ring or self._braking_due(v_ego)):
-      self.end_reason = RbEnd.gas
-      self.state = RbState.overridden
-      self.lost_n = 0
+    # gas = pause, not end (A_RESUME_MAX above). While pressed: no target (the planner runs no braking rule then either); the
+    # match and the distance are kept up as without the gas. At the release the slowdown goes on for this roundabout, from the
+    # speed and acceleration at that moment (the braking rule starts from the plan: no step), unless the line is passed, the
+    # braking then needed exceeds A_RESUME_MAX, or the press began inside the braking phase / within D_HOLD of the line and is
+    # released within D_HOLD of it: then the driver has decided, ended for this roundabout (no message). In the ring a press ends
+    # it for that ring at once (as before). A press held from before the match counts the same (it pauses from the match on).
+    if gas_override and self.state == RbState.ring:
+      self._override(RbEnd.gas)
+    elif gas_override and self.state in (RbState.confirming, RbState.approach) and not self.paused:
+      self.paused = True
+      self.pauses = min(self.pauses + 1, 255)
+      self.pause_in_braking = self.braking or self.distance <= D_HOLD or self._braking_due(v_ego)
+    elif not gas_override and self.paused:
+      self.paused = False
+      self.release_need = self._need(v_ego, a_ego)
+      if self.distance <= 0.0 or self.release_need > A_RESUME_MAX or (self.pause_in_braking and self.distance <= D_HOLD):
+        self._override(RbEnd.gasNoResume)
 
     fix = self._accept_fix(gps, new_fix, gps_age, v_ego)
     if fix is not None:
@@ -393,6 +566,10 @@ class RoundaboutSlowdown:
 
     if self.state != RbState.approach:
       return None
+    if self.paused:
+      if self.distance <= 0.0:
+        self._override(RbEnd.gas)   # at the line with the gas pressed: ended for this ring (as before)
+      return None
     if self.distance <= 0.0:
       self.state = RbState.ring
       self.ring_v0 = min(max(v_ego, V_LINE), V_RING)   # a car arriving faster is not braked back to 16 in the ring (review S2)
@@ -401,6 +578,21 @@ class RoundaboutSlowdown:
                   j_fin=RB_J_FIN, d_hold=D_HOLD)
 
   # --- helpers ---
+  def _override(self, reason):
+    """the driver's gas has ended the slowdown for this roundabout (sticky until the car leaves the line or passes the ring)"""
+    self.end_reason = reason
+    self.state = RbState.overridden
+    self.paused = False
+    self.lost_n = 0
+
+  def _need(self, v_ego: float, a_ego: float) -> float:
+    """the braking rule's late test if it started now: constant deceleration from v_ego to V_LINE at the line over the distance
+    left after the actuator delay and the S-shaped ramp-in to A_COMF from the car's acceleration (known_distance_brake.evaluate)"""
+    if self.distance <= 0.0 or v_ego <= V_LINE:
+      return 0.0
+    ramp = (A_COMF + max(0.0, a_ego)) / RB_J_IN + RB_J_IN / SNAP
+    return required_decel(v_ego, V_LINE, self.distance - v_ego * T_RESUME_DELAY - v_ego * ramp / 2.0)
+
   def _braking_due(self, v_ego: float) -> bool:
     """the slowdown would brake now: RB_A_PLAN (where the rule starts) or more is needed to reach V_LINE at the ring node
     (the rule's S-shaped need, without its delay and ramp-in terms)"""

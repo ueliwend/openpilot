@@ -395,6 +395,8 @@ struct LongitudinalPlanSP @0xf35cc4560bbf6ec2 {
       messageGiveWay @23 :Bool; # "Roundabout: you give way" this cycle
       messageEnded @24 :Bool;   # "Roundabout slowdown ended" this cycle
       endReason @25 :RoundaboutEnd;
+      pauses @26 :UInt8;        # gas presses that paused this roundabout's slowdown (gas = pause, not end)
+      releaseNeed @27 :Float32; # m/s^2 needed to reach 16 km/h at the line at the last release (resumes up to 1.0)
     }
 
     enum RoundaboutState {
@@ -405,6 +407,7 @@ struct LongitudinalPlanSP @0xf35cc4560bbf6ec2 {
       overridden @4;
       unavailable @5;
       confirming @6;
+      paused @7;               # gas pressed during the approach: no target until the release
     }
 
     enum RoundaboutEnd {
@@ -416,6 +419,7 @@ struct LongitudinalPlanSP @0xf35cc4560bbf6ec2 {
       jump @5;
       fastRoadNear @6;
       disabled @7;
+      gasNoResume @8;          # released too near the line or too fast to resume: the driver decides
     }
 
     struct MapCurve {

@@ -10,7 +10,8 @@ from opendbc.car import structs
 from openpilot.common.params import Params
 from openpilot.sunnypilot.selfdrive.controls.lib.longitudinal_planner import LongitudinalPlannerSP, A_MAP_UNCONFIRMED
 from openpilot.sunnypilot.selfdrive.controls.lib.known_distance_brake import A_COMF, KdSource
-from openpilot.sunnypilot.selfdrive.controls.lib.roundabout import GPS_FIX_LATENCY, VDOP_MAX
+from openpilot.sunnypilot.selfdrive.controls.lib.roundabout import GPS_FIX_LATENCY, VDOP_MAX, RoundaboutList, RbState, \
+  encode_list
 
 M = 1.0 / 111319.49
 
@@ -39,7 +40,7 @@ def make_sm(planner, north=0.0, v=14.0, mdl=None, enabled=True):
   return FakeSM(planner.gps_service, **{
     planner.gps_service: gps,
     'carControl': SimpleNamespace(enabled=enabled, cruiseControl=SimpleNamespace(override=False)),
-    'carState': SimpleNamespace(gasPressed=False, vEgo=v),
+    'carState': SimpleNamespace(gasPressed=False, vEgo=v, aEgo=0.0),
     'modelV2': mdl or model(v=v),
   })
 
@@ -51,7 +52,7 @@ def planner():
   CP = structs.CarParams(openpilotLongitudinalControl=True, longitudinalActuatorDelay=0.5)
   CP_SP = structs.CarParamsSP()
   p = LongitudinalPlannerSP(CP, CP_SP, None)
-  p.roundabout.list.loaded = False   # no list in the test tree
+  p.roundabout.list = RoundaboutList("/nonexistent/roundabouts.bin", load=False)   # no list: never loaded (failed)
   return p
 
 
@@ -197,3 +198,30 @@ def test_map_points_need_a_good_vdop(planner):
   sm[planner.gps_service].verticalAccuracy = VDOP_MAX + 1.0
   planner.update_known_distance(sm, 14.0, 0.0, 0.0)
   assert planner.map_points == {}
+
+
+def test_list_loads_in_slices_inside_the_loop_without_a_thread(planner, tmp_path, monkeypatch):
+  """the list is loaded in slices by the planner's own cycles (no thread: plannerd runs SCHED_FIFO on one core, a thread held
+  the loop for the whole ~6 s load on the car); the roundabout rule is unavailable until the last slice"""
+  import threading
+  import openpilot.sunnypilot.selfdrive.controls.lib.longitudinal_planner as lp
+  monkeypatch.setattr(lp, "RB_LOAD_BUDGET", 0.0)     # one slice per planner cycle
+  south = [[round(-(12.0 + s) * M * 1e6), 0] for s in range(800, -1, -25)]
+  path = tmp_path / "rb.bin"
+  path.write_bytes(encode_list({"source": {"release": "synthetic", "roads_dat_sha256": "0" * 64}, "rings": [[0, 0, 120]]},
+                               [(0, "primary", south, "0" * len(south))]))
+  Params().put_bool("RoundaboutSlowdown", True)
+  planner.roundabout.list = RoundaboutList(str(path), load=False)
+  threads = threading.active_count()
+  sm = make_sm(planner, north=-500.0)
+  calls = 0
+  while not planner.roundabout.list.loaded:
+    planner.update_known_distance(sm, 14.0, 0.0, 0.0)
+    calls += 1
+    assert calls < 1000 and not planner.roundabout.list.failed
+    if not planner.roundabout.list.loaded:
+      assert planner.roundabout.state == RbState.unavailable and planner.kd_output is None
+  assert calls > 3 and threading.active_count() == threads
+  for _ in range(10):
+    planner.update_known_distance(sm, 14.0, 0.0, 0.0)
+  assert planner.roundabout.state != RbState.unavailable

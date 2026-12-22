@@ -8,7 +8,7 @@ import pytest
 from openpilot.sunnypilot.selfdrive.controls.lib.known_distance_brake import KnownDistanceBrake, J_LATE, J_OUT, A_COMF, SNAP, \
   A_HOLD_MAX
 from openpilot.sunnypilot.selfdrive.controls.lib.roundabout import RoundaboutList, RoundaboutSlowdown, RbState, RbEnd, \
-  V_ROUNDABOUT, ODO_MAX, GPS_FIX_LATENCY, VDOP_MAX, encode_list, V_LINE, V_RING, L_RISE, RB_J_IN
+  V_ROUNDABOUT, ODO_MAX, GPS_FIX_LATENCY, VDOP_MAX, encode_list, V_LINE, V_RING, L_RISE, RB_J_IN, A_RESUME_MAX
 
 DT = 0.05
 FIX_EVERY = 20         # 1 Hz fixes at 20 Hz planner cycles
@@ -172,44 +172,97 @@ def test_message_on_slow_approach_without_braking(tmp_path):
   assert len(ev) == 1 and -ev[0][0] - RADIUS > 0.0
 
 
-def test_gas_override_is_sticky(tmp_path):
+def test_gas_pauses_and_the_release_resumes(tmp_path):
+  """gas = pause, not end (owner 18 Dec; missed roundabout e9 16:32, f4 608 m): far out a press pauses the slowdown (no target,
+  published state paused) and the release resumes it for the same roundabout"""
   rb = RoundaboutSlowdown(DT, make_list(tmp_path))
-  d = Drive(rb, -500.0, 14.0)
+  d = Drive(rb, -600.0, 14.0)
   d.run(2.5)
   assert rb.state == RbState.approach
-  tr = d.run(0.2, gas=True)
-  assert rb.state == RbState.overridden and tr[-1][2] is None
-  tr = d.run(3.0, gas=False)
-  assert all(x[2] is None for x in tr[-60:]) and rb.state == RbState.overridden
+  tr = d.run(2.0, gas=True)
+  assert rb.paused and rb.state_out == RbState.paused and all(x[2] is None for x in tr[1:])
+  d_paused = rb.distance
+  tr = d.run(0.5, gas=False)
+  assert not rb.paused and rb.state_out == RbState.approach and all(x[2] is not None for x in tr)
+  assert rb.pauses == 1 and rb.release_need < 0.5 and rb.end_reason == RbEnd.none
+  assert tr[-1][2].d == pytest.approx(d_paused - 14.0 * 0.5, abs=2.0)   # the distance was kept up during the pause
 
 
-def test_gas_held_from_before_the_match_is_no_override(tmp_path):
-  """replay 17 Dec 2026: the driver held the gas (openpilot engaged) when the roundabout was matched; after the release
-  the slowdown must come. A press that begins after the match still overrides (sticky)."""
+def test_gas_pause_keeps_tracking_turn_off(tmp_path):
+  """while paused the match is still checked: turning off ends it as without the gas"""
+  rb = RoundaboutSlowdown(DT, make_list(tmp_path))
+  d = Drive(rb, -600.0, 14.0)
+  d.run(2.5)
+  d.run(1.0, gas=True)
+  tr = d.run(3.0, gas=True, bearing=90.0)         # turned off: heading off the line on two fixes
+  assert rb.state == RbState.idle and rb.end_reason == RbEnd.turnedOff and not rb.paused
+  assert all(x[2] is None for x in tr)
+
+
+def test_missed_roundabout_e9_case_resumes_and_brakes(tmp_path):
+  """e9 16:32 (results/2026-12-20_missed_roundabout): pressed 324 m before the ring at 23.8 km/h for 8.6 s, released at 249 m at
+  36.5 km/h, then about 50 km/h toward the ring. Before: overridden for good. Now: resumed, braking to 16 km/h at the line"""
+  rb = RoundaboutSlowdown(DT, make_list(tmp_path))
+  d = Drive(rb, -(324.0 + RADIUS + 30.0), 23.8 / 3.6, with_rule=True)
+  d.run(30.0 / d.v)                                 # matched, 324 m out
+  assert rb.state == RbState.approach
+  for _ in range(int(8.6 / DT)):                    # the driver accelerates 23.8 -> 36.5 km/h with the gas
+    d.v += (36.5 - 23.8) / 3.6 / 8.6 * DT
+    d.run(DT, gas=True)
+  assert rb.paused
+  tr = []
+  while -d.n - RADIUS > 0.0:
+    if d.v < 50.0 / 3.6 and all(x[5] == 0.0 for x in d.trace[-5:]):
+      d.v = min(50.0 / 3.6, d.v + 1.0 * DT)        # after the release the car picks up toward 50 km/h until the rule brakes
+    tr += d.run(DT)
+  assert rb.pauses == 1 and rb.end_reason == RbEnd.none
+  assert d.v * 3.6 == pytest.approx(16.0, abs=2.0)  # at the line
+  assert min(x[5] for x in tr) >= -A_COMF - EPS     # within the normal cap
+
+
+def test_gas_held_from_before_the_match_pauses(tmp_path):
+  """replay 17 Dec 2026: the driver held the gas (openpilot engaged) when the roundabout was matched; after the release the
+  slowdown must come. A later press pauses again and the release resumes again (no longer sticky)"""
   rb = RoundaboutSlowdown(DT, make_list(tmp_path))
   d = Drive(rb, -600.0, 14.0, with_rule=True)
-  tr = d.run(4.0, gas=True)                       # matched while the gas is held
-  assert rb.state == RbState.approach and rb.gas_held
+  d.run(4.0, gas=True)                            # matched while the gas is held: paused
+  assert rb.state == RbState.approach and rb.paused
   tr = d.run(5.0, gas=False)                      # released: the target is there and the rule brakes
-  assert rb.state == RbState.approach and all(x[2] is not None for x in tr[-20:])
-  tr = d.run(25.0, gas=False)                     # braking starts where 0.5 m/s^2 is needed (about 165 m out at 14 m/s)
-  assert any(x[5] < 0.0 for x in tr)
-  tr = d.run(0.2, gas=True)                       # a new press after the match: override, sticky
-  assert rb.state == RbState.overridden and tr[-1][2] is None
-  tr = d.run(2.0, gas=False)
-  assert all(x[2] is None for x in tr) and rb.state == RbState.overridden
+  assert rb.state_out == RbState.approach and all(x[2] is not None for x in tr[-20:])
+  while not any(x[5] < 0.0 for x in d.trace):    # on until the rule brakes (about 110 m out at 14 m/s)
+    d.run(0.5, gas=False)
+  tr = d.run(0.2, gas=True)                       # a new press in the braking phase, far from the line: paused
+  assert rb.paused and tr[-1][2] is None
+  assert -d.n - RADIUS > 60.0
+  tr = d.run(1.0, gas=False)                      # released more than D_HOLD before the line, small need: resumes
+  assert rb.state_out == RbState.approach and all(x[2] is not None for x in tr) and rb.pauses == 2
 
 
-def test_gas_held_through_the_braking_point_overrides(tmp_path):
-  """review round 1: a press held from before the match and still held where braking would begin is an override (sticky):
-  no hard braking after a late release, no message while the gas is held"""
+def test_gas_held_through_the_braking_point_ends_at_the_release(tmp_path):
+  """a press held through the point where braking would begin and released when only firmer braking than A_RESUME_MAX would
+  reach the line speed: the driver has decided, ended for this roundabout (no message, no braking after the release)"""
   rb = RoundaboutSlowdown(DT, make_list(tmp_path))
   d = Drive(rb, -400.0, 14.0, with_rule=True)
-  tr = d.run(22.0, gas=True)                      # 308 m driven: about 80 m left, ~1.2 m/s^2 needed (braking due from ~107 m)
-  assert rb.state == RbState.overridden and rb.end_reason == RbEnd.gas
-  assert not any(x[3] for x in d.trace)           # no message while the gas was held
-  tr = d.run(5.0, gas=False)                      # released 80 m out: no target, no braking
-  assert all(x[2] is None and x[5] == 0.0 and not x[3] for x in tr) and rb.state == RbState.overridden
+  d.run(22.0, gas=True)                           # 308 m driven: about 80 m left at 14 m/s
+  assert rb.paused and not any(x[3] for x in d.trace)
+  tr = d.run(5.0, gas=False)
+  assert rb.state == RbState.overridden and rb.end_reason == RbEnd.gasNoResume and rb.release_need > A_RESUME_MAX
+  assert all(x[2] is None and x[5] == 0.0 and not x[3] and not x[4] for x in tr)
+
+
+def test_press_in_the_braking_phase_released_near_the_line_ends(tmp_path):
+  """a press that begins while the rule brakes and is released within D_HOLD of the line ends it even with a small need (the
+  driver chose the speed near the line); released farther out it resumes (previous test)"""
+  rb = RoundaboutSlowdown(DT, make_list(tmp_path))
+  d = Drive(rb, -150.0, 6.0, with_rule=True)
+  d.run((150.0 - 75.0) / 6.0)                      # 75 m before the line, slow approach
+  rb.braking = True                                # the rule has been braking for this roundabout (as notify_braking sets it)
+  d.run(0.2, gas=True)
+  assert rb.paused and rb.pause_in_braking
+  d.run((75.0 - 40.0) / 6.0, gas=True)            # released 40 m before the line at 6 m/s: need is small
+  tr = d.run(1.0, gas=False)
+  assert rb.state == RbState.overridden and rb.end_reason == RbEnd.gasNoResume and rb.release_need <= A_RESUME_MAX
+  assert all(x[2] is None for x in tr)
 
 
 def test_gas_held_into_the_ring_overrides(tmp_path):
@@ -218,30 +271,199 @@ def test_gas_held_into_the_ring_overrides(tmp_path):
   d = Drive(rb, -150.0, 5.0, with_rule=True)
   tr = d.run(30.0, gas=True)                      # 150 m: into the ring
   assert RbState.ring not in [x[6] for x in tr]   # never in the ring state while the gas is held: overridden at the node
-  assert RbState.overridden in [x[6] for x in tr]
+  assert RbState.overridden in [x[6] for x in tr] and rb.end_reason == RbEnd.gas
   tr = d.run(5.0, gas=False)                      # released in the ring: no target, no braking
   assert all(x[2] is None and x[5] == 0.0 for x in tr)
   assert not any(x[3] for x in d.trace)
 
 
-def test_no_message_while_the_gas_is_held(tmp_path):
-  """slow approach: the 8 s message waits until the held press is released (then it comes once)"""
+def test_gas_in_the_ring_ends_it(tmp_path):
+  rb = RoundaboutSlowdown(DT, make_list(tmp_path))
+  d = Drive(rb, -120.0, 5.5)
+  d.run(25.0)
+  assert rb.state == RbState.ring
+  tr = d.run(0.5, gas=True)
+  assert rb.state == RbState.overridden and rb.end_reason == RbEnd.gas
+  tr = d.run(3.0, gas=False)                      # no target again in this ring (idle once two fixes are off the approach line)
+  assert all(x[2] is None for x in tr) and rb.state in (RbState.overridden, RbState.idle)
+
+
+def test_no_message_while_the_gas_is_held_and_none_repeated(tmp_path):
+  """slow approach: the 8 s message waits until the held press is released (then it comes once); a later pause and release
+  give no second message"""
   rb = RoundaboutSlowdown(DT, make_list(tmp_path))
   d = Drive(rb, -150.0, 5.0)
-  tr = d.run(24.0, gas=True)                      # 120 m: 18 m before the node, inside the 8 s message range
+  tr = d.run(20.0, gas=True)                      # 100 m: inside the 8 s message range
   assert rb.state == RbState.approach and not any(x[3] for x in tr)
   tr = d.run(1.0, gas=False)
   assert sum(1 for x in tr if x[3]) == 1
+  d.run(0.5, gas=True)
+  tr = d.run(1.0, gas=False)
+  assert not any(x[3] for x in tr) and sum(1 for x in d.trace if x[3]) == 1
 
 
-def test_gas_held_from_before_the_engagement_is_no_override(tmp_path):
+def test_gas_held_from_before_the_engagement_pauses(tmp_path):
   rb = RoundaboutSlowdown(DT, make_list(tmp_path))
   d = Drive(rb, -500.0, 14.0)
   d.run(1.0, gas=True, enabled=False)             # driving with the gas, openpilot off
-  d.run(3.0, gas=True)                            # engaged with the gas still pressed: matched
-  assert rb.state == RbState.approach
+  d.run(3.0, gas=True)                            # engaged with the gas still pressed: matched, paused
+  assert rb.state == RbState.approach and rb.paused
   tr = d.run(2.0, gas=False)
-  assert rb.state == RbState.approach and tr[-1][2] is not None
+  assert rb.state_out == RbState.approach and tr[-1][2] is not None
+
+
+def test_release_test_counts_delay_and_ramp_from_the_cars_acceleration(tmp_path):
+  """the release decides with the braking rule's own late test: the same speed and distance resume when the car is not
+  accelerating and end when it still accelerates hard (its ramp-in to braking takes that much more distance)"""
+  for a_ego, resumed in ((0.0, True), (2.0, False)):
+    rb = RoundaboutSlowdown(DT, make_list(tmp_path))
+    d = Drive(rb, -(115.0 + RADIUS + 42.0), 14.0)
+    d.run(3.0)                                      # matched, about 115 m left
+    d.run(0.1, gas=True)
+    assert rb.paused and 105.0 < rb.distance < 125.0
+    rb.update(True, True, d.last, False, 0.3, 14.0, False, a_ego)
+    assert (rb.state_out == RbState.approach) == resumed, (a_ego, rb.release_need)
+    assert resumed or (rb.state == RbState.overridden and rb.end_reason == RbEnd.gasNoResume)
+
+
+def test_resume_starts_from_the_plan_without_a_step(tmp_path):
+  """at the release the braking rule starts from the planner's last output and continues its jerk (C2): no step in the
+  acceleration and the jerk changes at most SNAP per second"""
+  rb = RoundaboutSlowdown(DT, make_list(tmp_path))
+  d = Drive(rb, -400.0, 14.0, with_rule=True)
+  d.run(3.0)
+  d.run(13.0, gas=True)                           # 182 m driven: ~200 m left, need ~0.5 (< A_RESUME_MAX)
+  tr = d.run(12.0, gas=False)
+  assert rb.state_out == RbState.approach and rb.release_need <= A_RESUME_MAX
+  a = [0.0] + [x[5] for x in tr]
+  j = [(a2 - a1) / DT for a1, a2 in zip(a, a[1:], strict=False)]
+  assert any(x < 0.0 for x in a)
+  assert max(abs(x) for x in j) <= 1.5 + EPS
+  assert max(abs(j2 - j1) for j1, j2 in zip(j, j[1:], strict=False)) <= SNAP * DT + 1e-3
+
+
+# --- loading the list in slices (no thread) ---
+def _reference_load(path):
+  """the car base's one-piece loop (roundabout.py of openpilot e15eb5897a, RoundaboutList.load), for the equivalence test"""
+  import json
+  import math
+  import struct
+  import zlib
+  from array import array
+  from openpilot.sunnypilot.selfdrive.controls.lib.roundabout import _xy, CELL_DEG
+  raw = zlib.decompress(open(path, "rb").read())
+  hlen = struct.unpack("<I", raw[4:8])[0]
+  header = json.loads(raw[8:8 + hlen])
+  n = sum(e[2] for e in header["entries"])
+  o = 8 + hlen
+  lat_i, lon_i = array("i"), array("i")
+  lat_i.frombytes(raw[o:o + 4 * n])
+  lon_i.frombytes(raw[o + 4 * n:o + 8 * n])
+  lat = array("d", (x / 1e6 for x in lat_i))
+  lon = array("d", (x / 1e6 for x in lon_i))
+  rem, owner = array("f", bytes(4 * n)), array("i", bytes(4 * n))
+  first, grid, i0 = array("i"), {}, 0
+  for ei, (_ring, _cls, npts, _j) in enumerate(header["entries"]):
+    first.append(i0)
+    acc = 0.0
+    owner[i0 + npts - 1] = ei
+    for k in range(npts - 2, -1, -1):
+      g = i0 + k
+      owner[g] = ei
+      x, y = _xy(lat[g], lon[g], lat[g + 1], lon[g + 1])
+      acc += math.hypot(x, y)
+      rem[g] = acc
+      la0, la1 = (lat[g], lat[g + 1]) if lat[g] <= lat[g + 1] else (lat[g + 1], lat[g])
+      lo0, lo1 = (lon[g], lon[g + 1]) if lon[g] <= lon[g + 1] else (lon[g + 1], lon[g])
+      for i in range(math.floor((la0 - 0.0002) / CELL_DEG), math.floor((la1 + 0.0002) / CELL_DEG) + 1):
+        for j in range(math.floor((lo0 - 0.0003) / CELL_DEG), math.floor((lo1 + 0.0003) / CELL_DEG) + 1):
+          grid.setdefault((i, j), array("i")).append(g)
+    i0 += npts
+  first.append(i0)
+  return lat, lon, rem, owner, first, grid
+
+
+def _random_list(tmp_path, n_lines=300, seed=1):
+  import random
+  rnd = random.Random(seed)
+  rings, lines = [], []
+  for r in range(n_lines // 3):
+    lat0, lon0 = rnd.uniform(46.0, 47.5), rnd.uniform(6.0, 10.0)
+    rings.append([round(lat0 * 1e6), round(lon0 * 1e6), rnd.randint(80, 400)])
+    for _ in range(3):
+      pts, la, lo = [], lat0 + rnd.uniform(-0.02, 0.02), lon0 + rnd.uniform(-0.02, 0.02)
+      for _k in range(rnd.randint(1, 60)):
+        pts.append([round(la * 1e6), round(lo * 1e6)])
+        la, lo = la + rnd.uniform(-0.004, 0.004), lo + rnd.uniform(-0.004, 0.004)
+      lines.append((r, rnd.choice(["primary", "secondary", "tertiary"]), pts, "".join(rnd.choice("0012") for _ in pts)))
+  p = tmp_path / "rand.bin"
+  p.write_bytes(encode_list({"source": {"release": "random", "roads_dat_sha256": "1" * 64}, "rings": rings}, lines))
+  return str(p)
+
+
+def test_sliced_load_equals_the_one_piece_loop(tmp_path):
+  """same arrays, bit for bit, and the same grid (cells and the order of segments in each) as the former loop"""
+  path = _random_list(tmp_path)
+  lst = RoundaboutList(path)
+  lat, lon, rem, owner, first, grid = _reference_load(path)
+  assert lst.loaded and not lst.failed
+  for a, b in ((lst.lat, lat), (lst.lon, lon), (lst.rem, rem), (lst.owner, owner), (lst.first, first)):
+    assert a.typecode == b.typecode and a.tobytes() == b.tobytes()
+  assert set(lst.grid) == set(grid) and all(lst.grid[k].tobytes() == grid[k].tobytes() for k in grid)
+
+
+def test_load_in_slices_until_done(tmp_path, monkeypatch):
+  """load_step with no budget does one slice per call; the list is usable only when all slices are done"""
+  import openpilot.sunnypilot.selfdrive.controls.lib.roundabout as rbm
+  monkeypatch.setattr(rbm, "LOAD_BLOCK_PTS", 64)
+  monkeypatch.setattr(rbm, "LOAD_JSON_ITEMS", 20)
+  path = _random_list(tmp_path)
+  lst = RoundaboutList(path, load=False)
+  calls = 0
+  while lst.load_step(0.0):
+    calls += 1
+    assert not lst.loaded
+  assert lst.loaded and calls > 20
+  ref = RoundaboutList(path)
+  assert lst.rem.tobytes() == ref.rem.tobytes() and set(lst.grid) == set(ref.grid)
+  assert not lst.load_step(0.0)                    # nothing more to do
+
+
+def test_load_failures_leave_it_unavailable_without_raising(tmp_path):
+  good = open(_random_list(tmp_path), "rb").read()
+  for name, data in (("trunc.bin", good[:len(good) // 2]), ("garbage.bin", b"not a list"),
+                     ("header.bin", zlib_bad_header())):
+    p = tmp_path / name
+    p.write_bytes(data)
+    lst = RoundaboutList(str(p), load=False)
+    while lst.load_step(0.0):
+      pass
+    assert lst.failed and not lst.loaded
+    rb = RoundaboutSlowdown(DT, lst)
+    assert rb.update(True, True, fix(-500.0), True, 0.2, 14.0, False) is None and rb.state == RbState.unavailable
+
+
+def zlib_bad_header():
+  import json
+  import struct
+  import zlib
+  hb = json.dumps({"format": "inster-roundabouts/2", "rings": [], "entries": [[0, "primary", 5, 0]]}).encode()[:-3]
+  return zlib.compress(b"IRB2" + struct.pack("<I", len(hb)) + hb + bytes(45))
+
+
+def test_header_parsed_in_slices_equals_json(tmp_path):
+  import json
+  from openpilot.sunnypilot.selfdrive.controls.lib.roundabout import _parse_object
+  for s in ('{"a": [1, [2, "x"], {"k": [3]}], "b" : {"c": [ ]}, "e": [], "f": "g", "h": 1.5e3, "i": [ true , null ]}',
+            '{}', ' { "x" : [ [1,2] , [3,4] ] } '):
+    out = {}
+    for _ in _parse_object(s, out):
+      pass
+    assert out == json.loads(s)
+  for bad in ('{"a": [1, 2}', '{"a" 1}', '[1]', '{"a": 1} x', '{"a": [1,]}'):
+    with pytest.raises(ValueError):
+      for _ in _parse_object(bad, {}):
+        pass
 
 
 def test_single_jump_rejected_consistent_jump_ends_with_message(tmp_path):
@@ -341,15 +563,17 @@ def test_closed_loop_1hz_fixes_smooth_and_on_target(tmp_path, v_kph, latency):
   assert sum(1 for x in tr if x[3]) == 1                      # one message
 
 
-def test_gas_override_survives_one_off_line_fix(tmp_path):
+def test_gas_pause_survives_one_off_line_fix(tmp_path):
   rb = RoundaboutSlowdown(DT, make_list(tmp_path))
   d = Drive(rb, -500.0, 14.0)
   d.run(2.5)
   d.run(0.2, gas=True)
-  assert rb.state == RbState.overridden
-  d.run(1.0, east=14.0)              # one fix 14 m to the side (position noise)
-  tr = d.run(3.0)
-  assert rb.state == RbState.overridden and all(x[2] is None for x in tr)
+  assert rb.paused
+  d.run(1.0, east=14.0, gas=True)    # one fix 14 m to the side (position noise)
+  tr = d.run(3.0, gas=True)
+  assert rb.paused and rb.state == RbState.approach and all(x[2] is None for x in tr)
+  tr = d.run(1.0)
+  assert rb.state_out == RbState.approach and tr[-1][2] is not None
 
 
 def test_no_false_jump_after_gap_on_a_bend(tmp_path):
