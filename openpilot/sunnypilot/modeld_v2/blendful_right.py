@@ -23,7 +23,8 @@ from openpilot.common.filter_simple import FirstOrderFilter
 from openpilot.common.realtime import DT_MDL
 from openpilot.sunnypilot.modeld_v2.blendful import Blendful, LANE_WIDTH_DEFAULT, LINE_STD, LOOKAHEAD_TIME, MIN_LOOKAHEAD, MIN_SPEED
 from openpilot.sunnypilot.modeld_v2.constants import ModelConstants, Plan
-from openpilot.sunnypilot.modeld_v2.plan_correction import approach_length, fit_amplitude, instant_gain, profile_length, shift_plan, smoothstep
+from openpilot.sunnypilot.modeld_v2.plan_correction import LC_FACTOR, approach_length, fit_amplitude, instant_gain, profile_length, shift_plan, \
+  smoothstep
 from openpilot.sunnypilot.modeld_v2.radar_clearance import RadarClearance, RadarFrame, clearance_q
 
 X_IDXS = np.array(ModelConstants.X_IDXS)
@@ -103,6 +104,44 @@ DRIVER_YIELD_TORQUE = (30.0, 120.0)  # (1e9, 2e9) switches B3c off (factor 1 alw
 # round 2 S1: a fixed 1e-4 1/m was a 22 cm shift at 120 km/h and raised the thresholds there)
 DRIVER_YIELD_SIGN_SHIFT = 0.01  # m
 DRIVER_YIELD_TAU_RISE = SMOOTH_STAGE_TAU  # s, first stage of the return after the let-go (the fast return, owner 18 Dec 14:05)
+# Driver line (owner 22 Dec 2026 19:12; inster-dev results/2026-12-22_cooperative_steering_follow_line): when the driver clearly holds the
+# car on another line (torque sustained in one direction, not a resting hand), the line all corrections steer to is shifted slowly toward
+# where he holds the car, until the torque he needs is about 0.  One lateral offset delta (m, model frame: > 0 right), added ONCE to the
+# final correction target of BlendfulCorrection (modes Regular and Right line), outside every share: it equals shifting Keep Right's target
+# (its fit is linear) and Regular's / the model's path by delta, so nothing pulls back against it and B3c's yield (Keep Right's share on his
+# present torque, fast) and this offset (on his torque held over a distance, slow) add without counting twice: once his torque is ~0, B3c's
+# factor is 1 again and the offset holds the line.  P / I / D in controlsd keep their full strength around the shifted line.
+#  - engagement: the filtered torque above DRIVER_LINE_ENGAGE in one direction for DRIVER_LINE_ONSET metres (distance, smoothstep) arms the
+#    adoption; below it the engagement decays over DRIVER_LINE_DECAY metres; a reversal of his torque restarts it.
+#  - rate: engagement x smoothstep(|torque| over DRIVER_LINE_TORQUE) x the room factor x r(v), r(v) = R tanh(K v / R) (one C2 curve over the
+#    whole speed range: distance-based K at low speed, at most R m/s); fades to 0 toward the override (DRIVER_LINE_OVERRIDE, a manoeuvre)
+#  - room: the car stays DRIVER_LINE_ROOM inside the line (LINE_BOUND) / edge (EDGE_BOUND) bounds Keep Right uses, |delta| <= DRIVER_LINE_MAX
+#  - forget: kept DRIVER_LINE_HOLD metres after the last adoption, then back to 0 at half the rate with a soft landing; at once (2x the
+#    rate) on a blinker, a junction / roundabout episode, a line jump, a radar clearance no-growth or swerve hand-over, or once either
+#    ego lane line has been missing for DRIVER_LINE_LINES_GONE metres (no adoption then either); reset with the correction's own release (lane change, lateral
+#    control off, below MIN_SPEED, mode Off, invalid input)
+#  - smoothness: every step of the target rate passes two first-order stages, so delta's rate is C1 and delta C2; the delivered correction
+#    passes the final limiter as before
+DRIVER_LINE = True  # False = off (the class is not consulted: the car as before, bit for bit)
+DRIVER_LINE_TORQUE_TAU = 0.5  # s, first-order filter of carState.steeringTorque (the resting hand's zero-mean jitter)
+DRIVER_LINE_ENGAGE = 50.0  # raw: the filtered torque above this in one direction counts toward the onset distance
+# onset distance held above DRIVER_LINE_ENGAGE (m): engagement 0 -> 1 (smoothstep) between a + b v and c + d v (straight lines in v, one
+# smooth curve each over the whole speed range): 30 km/h 18 -> 37 m (2.2 -> 4.4 s), 100 km/h 38 -> 76 m (1.4 -> 2.7 s)
+DRIVER_LINE_ONSET = ((10.0, 1.0), (20.0, 2.0))  # ((a m, b s), (c m, d s))
+DRIVER_LINE_DECAY = 150.0  # m: the engagement falls by 1 over this distance while the torque is below DRIVER_LINE_ENGAGE
+DRIVER_LINE_TORQUE = (25.0, 45.0)  # raw: adoption weight 0 -> 1 of the filtered torque once engaged (the residual he keeps: ~25-30 raw)
+DRIVER_LINE_OVERRIDE = (130.0, 150.0)  # raw: the weight falls back to 0 toward steeringPressed (150): a full override is a manoeuvre
+DRIVER_LINE_RATE_K = 0.004  # m of line shift per m driven at full weight, low speed (0.3 m in 75 m)
+DRIVER_LINE_RATE_MAX = 0.08  # m/s, the rate's ceiling (tanh), so r(v) is one C2 curve over the whole speed range
+DRIVER_LINE_MAX = 1.0  # m
+DRIVER_LINE_ROOM = 0.2  # m: the adoption toward a side fades out within this of that side's bound (and of DRIVER_LINE_MAX)
+DRIVER_LINE_HOLD = 300.0  # m: the adopted line is kept this far after the last adoption
+DRIVER_LINE_BACK = 0.5  # share of r(v) for the return to the normal line after the hold
+DRIVER_LINE_LAND = 20.0  # m: soft landing of a return: rate <= |delta| v / DRIVER_LINE_LAND
+DRIVER_LINE_EVENT_RATE = 2.0  # share of r(v) for the return at a blinker / junction / line jump
+DRIVER_LINE_STAGE_TAU = SMOOTH_STAGE_TAU  # s, each of the two stages of the rate
+DRIVER_LINE_ACTIVE_W = 0.05  # adoption weight above which the hold distance restarts
+DRIVER_LINE_LINES_GONE = 10.0  # m with either ego lane line missing before that counts as an event (one bad frame does not)
 # Keep Right C2 shape + line filter (owner 22 Dec 2026 00:19; inster-dev results/2026-12-22_keep_right_c2_filter):
 # (1) INPUT_TIME_FILTER 'brown': the four motion compensated input filters (lines, edges) keep a level and a drift per point (Brown's
 #     double exponential, discount exp(-dt / MEAS_TAU) per frame) instead of the first-order MEAS_TAU filter: a line whose position the
@@ -1438,6 +1477,149 @@ class RightLineBlendful:
 
 
 
+def driver_line_rate(v: float) -> float:
+  """r(v) = R tanh(K v / R), m/s: K v (distance-based) at low speed, at most R; one smooth curve over the whole speed range."""
+  return DRIVER_LINE_RATE_MAX * float(np.tanh(DRIVER_LINE_RATE_K * max(v, 0.0) / DRIVER_LINE_RATE_MAX))
+
+
+def _driver_line_fit_gain_continuous() -> float:
+  """d / delta of Keep Right's profile fit (B4: D s(x / L_c) fitted over FIT_WINDOW of L_a) for a constant shift delta of the target, in
+  the fit's continuous limit: the sums over the model points become integrals with the points' density (X_IDXS ~ i^2, so dx ~ x^(1/2) di,
+  density ~ x^(-1/2)).  With u = x / L_c and L_c = LC_FACTOR L_a the window is u in [FIT_WINDOW / LC_FACTOR] at every speed, so the gain
+  is one number (1.5157): G = int s u^-1/2 du / int s^2 u^-1/2 du, s = 3u^2 - 2u^3, in closed form.
+  Task -0431- (twin / speed-curve audit 23 Dec 2026): the discrete fit over the hard window took model points in or out one by one, so its
+  gain saw-toothed 1.37 .. 1.71 (steps up to 0.29) at about 15 speeds between 18 and 73 km/h; this constant is the curve that saw-tooth
+  scatters around (its mean 1.521 over 18-130 km/h), C-infinity in speed (owner 22 Dec 19:02: speed-dependent values are one C2 curve)."""
+  def f(u: float, n: float) -> float:  # int u^n du
+    return u ** (n + 1.0) / (n + 1.0)
+  a, b = FIT_WINDOW[0] / LC_FACTOR, FIT_WINDOW[1] / LC_FACTOR
+  num = 3.0 * (f(b, 1.5) - f(a, 1.5)) - 2.0 * (f(b, 2.5) - f(a, 2.5))
+  den = 9.0 * (f(b, 3.5) - f(a, 3.5)) - 12.0 * (f(b, 4.5) - f(a, 4.5)) + 4.0 * (f(b, 5.5) - f(a, 5.5))
+  return num / den
+
+
+DRIVER_LINE_FIT_GAIN = _driver_line_fit_gain_continuous()
+
+
+def driver_line_fit_gain(v: float) -> float:
+  """d / delta of Keep Right's profile fit for a constant shift delta of the target: the correction this adds equals shifting Keep Right's
+  target by delta (the fit is linear), in the fit's continuous limit, which is the same at every speed (see above; v kept for the callers)."""
+  return DRIVER_LINE_FIT_GAIN
+
+
+class DriverLine:
+  """The driver's line (DRIVER_LINE block above).  delta: the lateral shift (m, > 0 right) of the line every correction steers to."""
+  def __init__(self):
+    self.reset()
+
+  def reset(self):
+    self.delta = 0.0
+    self.rate = 0.0  # second stage = delta's rate, m/s
+    self.s1 = 0.0  # first stage of the rate
+    self.tq = 0.0  # filtered torque, raw (> 0 left)
+    self.tq_seeded = False
+    self.onset = 0.0  # m held above DRIVER_LINE_ENGAGE in the direction self.side
+    self.side = 0  # +1 the driver holds to the right, -1 to the left, 0 none
+    self.engage = 0.0
+    self.quiet = DRIVER_LINE_HOLD  # m since the last adoption (starts 'held out': nothing to keep)
+    self.lines_gone = 0.0  # m driven with either ego lane line missing (<= 0.5)
+    self.w = 0.0  # last adoption weight (log)
+    self.room = 1.0  # last room factor (log)
+
+  @staticmethod
+  def bounds(mo: dict) -> tuple[float | None, float | None]:
+    """Room of the car centre (m) to the left / right bound at x = 0: line - W_R - LINE_BOUND where the line is present (> 0.5), else the
+    clear edge - W_R - EDGE_BOUND, else None (no bound known: no adoption toward that side)."""
+    lines = mo['lane_lines'][0, :, 0, 0]
+    probs = mo['lane_lines_prob'][0, 1::2]
+    room = [None, None]
+    for i, (line_i, sgn) in enumerate(((1, -1.0), (2, 1.0))):
+      if float(probs[line_i]) > 0.5 and np.isfinite(lines[line_i]):
+        room[i] = sgn * float(lines[line_i]) - W_R - LINE_BOUND
+      elif 'road_edges' in mo and 'road_edges_stds' in mo:
+        e, s = float(mo['road_edges'][0, i, 0, 0]), float(mo['road_edges_stds'][0, i, 0, 0])
+        if np.isfinite(e) and np.isfinite(s) and s < 0.5:
+          room[i] = sgn * e - W_R - EDGE_BOUND
+    return room[0], room[1]
+
+  def update(self, mo: dict, v_ego: float, driver_torque: float, dt: float, run: bool, event: bool) -> float:
+    """One model frame.  run False (lane change, lateral control off, below MIN_SPEED, mode Off): reset (the delivered correction releases
+    through the final limiter).  event: blinker, junction / roundabout episode or line jump (return at the event rate).  Returns delta."""
+    if not run:
+      self.reset()
+      return 0.0
+    v = max(float(v_ego), 0.0)
+    tq = float(driver_torque) if np.isfinite(driver_torque) else 0.0
+    if not self.tq_seeded:
+      self.tq, self.tq_seeded = tq, True
+    else:
+      self.tq += (tq - self.tq) * dt / (dt + DRIVER_LINE_TORQUE_TAU)
+    side = -1 if self.tq > 0.0 else 1  # torque > 0 = left = toward y < 0
+    ds = v * dt
+    # engagement: held above DRIVER_LINE_ENGAGE in one direction over a distance
+    if abs(self.tq) >= DRIVER_LINE_OVERRIDE[1]:  # a full override is a manoeuvre: its torque never counts toward a line choice
+      self.onset, self.engage = 0.0, 0.0
+    elif abs(self.tq) > DRIVER_LINE_ENGAGE:
+      if side != self.side:
+        self.side, self.onset, self.engage = side, 0.0, 0.0
+      self.onset += ds
+      (a0, b0), (a1, b1) = DRIVER_LINE_ONSET
+      s0, s1 = a0 + b0 * v, a1 + b1 * v
+      self.engage = max(self.engage, float(ss((self.onset - s0) / (s1 - s0))))
+    else:
+      self.onset = 0.0
+      self.engage = max(self.engage - ds / DRIVER_LINE_DECAY, 0.0)
+      if side != self.side and abs(self.tq) > DRIVER_LINE_TORQUE[0]:  # he pushes the other way: a new line choice needs its own onset
+        self.engage = 0.0
+    # a line choice lives in a marked lane: without both ego lines (junction, roundabout, unmarked road, lines ending) nothing is adopted
+    # and an adopted line returns at the event rate, in both modes (review M1)
+    # counted over a distance (review S5): one frame of a worn or interrupted line does not drop an adopted line
+    probs = mo['lane_lines_prob'][0, 1::2]
+    if float(probs[1]) > 0.5 and float(probs[2]) > 0.5:
+      self.lines_gone = 0.0
+    else:
+      self.lines_gone += ds
+    if self.lines_gone > DRIVER_LINE_LINES_GONE:
+      event = True
+    a = abs(self.tq)
+    w_tq = float(ss((a - DRIVER_LINE_TORQUE[0]) / (DRIVER_LINE_TORQUE[1] - DRIVER_LINE_TORQUE[0])))
+    w_tq *= 1.0 - float(ss((a - DRIVER_LINE_OVERRIDE[0]) / (DRIVER_LINE_OVERRIDE[1] - DRIVER_LINE_OVERRIDE[0])))
+    w = self.engage * w_tq if (side == self.side and not event) else 0.0  # no adoption at a blinker / junction / line jump
+    room_l, room_r = self.bounds(mo)
+    r = driver_line_rate(v)
+    room_side = room_r if side > 0 else room_l
+    room = 0.0 if room_side is None else float(ss(room_side / DRIVER_LINE_ROOM))
+    room *= float(ss((DRIVER_LINE_MAX - side * self.delta) / DRIVER_LINE_ROOM))
+    # second bound, on the line itself: with both bounds known, a car on the lane centre shifted by delta keeps the same room (the car
+    # leads the line in his direction while he pushes, so the first bound normally acts first; this one holds if it does not)
+    if room_l is not None and room_r is not None:
+      cap = (room_l + room_r) / 2  # room of a car on the centre between the two bounds
+      room *= float(ss((cap - side * self.delta) / DRIVER_LINE_ROOM))
+    target = side * r * w * room
+    self.w, self.room = w, room
+    # the hold distance restarts while he adopts or still holds toward the adopted side (above DRIVER_LINE_TORQUE[0]); it runs once he
+    # has let go there (or pushes back), so a return he resists stops at once
+    holding = self.delta != 0.0 and side * self.delta > 0.0 and abs(self.tq) > DRIVER_LINE_TORQUE[0]
+    if w > DRIVER_LINE_ACTIVE_W or holding:
+      self.quiet = 0.0
+    else:
+      self.quiet += ds
+    if event:
+      self.quiet = max(self.quiet, DRIVER_LINE_HOLD)
+    if self.delta != 0.0:
+      sd = 1.0 if self.delta > 0.0 else -1.0
+      if self.quiet >= DRIVER_LINE_HOLD:  # return to the normal line, landing softly
+        back = (DRIVER_LINE_EVENT_RATE if event else DRIVER_LINE_BACK) * r
+        target -= sd * min(back, abs(self.delta) * v / DRIVER_LINE_LAND)
+      room_d = room_r if sd > 0 else room_l  # the car beyond the bound on delta's side: take delta back
+      if room_d is not None and room_d < 0.0:
+        target -= sd * min(r * float(ss(-room_d / DRIVER_LINE_ROOM)), abs(self.delta) * v / DRIVER_LINE_LAND)
+    self.s1 += (target - self.s1) * dt / (dt + DRIVER_LINE_STAGE_TAU)
+    self.rate += (self.s1 - self.rate) * dt / (dt + DRIVER_LINE_STAGE_TAU)
+    self.delta = float(np.clip(self.delta + self.rate * dt, -DRIVER_LINE_MAX, DRIVER_LINE_MAX))
+    return self.delta
+
+
 # ---------------------------------------------------------------------------------------------------------------------------------
 class BlendfulCorrection:
   """Selector, reference instance, the yield cap and the final limiter: turns the per-frame model output into the profile amplitude k0 of
@@ -1463,6 +1645,8 @@ class BlendfulCorrection:
     self.right_idle = True
     self.invalid = False  # this frame's inputs or computed correction were non-finite: released toward 0, instances reset (S3)
     self.update_ms = 0.0  # time of the whole last update (S5); fill_log consumes it
+    self.driver = DriverLine()  # the driver's line (DRIVER_LINE): one offset, added once to the final correction target
+    self.k_drv = 0.0  # its share of the last frame's target k0 (log / tests)
 
   @property
   def releasing(self) -> bool:
@@ -1512,6 +1696,8 @@ class BlendfulCorrection:
     self.cap_mem = {}
     self.cap_active = self.release_window = self.hand_over = self.hand_over_counting = False
     self.k_up = 0.0
+    self.driver.reset()
+    self.k_drv = 0.0
     self.c = self._limit(0.0, v, RELEASE)
     self.k0 = self.c / self.gain
     return self.k0
@@ -1537,6 +1723,8 @@ class BlendfulCorrection:
       self.reference.update(mo, v_ego, active, model_curvature, enabled=False)
       self.cap_active = self.release_window = self.hand_over = self.hand_over_counting = False
       self.cap_mem = {}
+      self.driver.reset()
+      self.k_drv = 0.0
       c = self._limit(0.0, v_lim, RELEASE)
       self.c, self.k0, self.k_up = c, c / f, 0.0
       self.result = RightResult()
@@ -1587,6 +1775,17 @@ class BlendfulCorrection:
     if not (np.isfinite(k0_target) and np.isfinite(self.k_up)):
       return self._release_invalid(v_lim)
     self.result = res
+    self.k_drv = 0.0
+    if DRIVER_LINE:  # the driver's line: one offset for every share (Keep Right, Regular, the model's path), before the cap and the limiter
+      dt_d = float(p.frame_dt) if 0.2 * DT_MDL <= p.frame_dt <= 5.0 * DT_MDL else DT_MDL
+      # events: blinker, junction episode, line jump, and a safety yield (radar clearance no-growth, swerve hand-over: review S1), so the
+      # adopted line is forgotten, not re-applied when the yield ends
+      event = bool(p.left_blinker or p.right_blinker or res.episode or res.no_growth or res.own_yield or
+                   (right_runs and res.log.get('f_jump', 1.0) == 0.0))
+      delta = self.driver.update(mo, v_lim, p.driver_torque, dt_d, run=bool(p.lat_active) and not res.fading, event=event)
+      if delta != 0.0:
+        self.k_drv = 6.0 * driver_line_fit_gain(v_lim) * delta / profile_length(v_lim) ** 2
+        k0_target = k0_target + self.k_drv
     c_target = f * k0_target
     release = FADING_RELEASE if res.fading else RELEASE
     self.cap_active = False
@@ -1752,4 +1951,6 @@ def fill_log(builder, ctl: BlendfulCorrection, mode: int, v_ego: float) -> None:
   builder.blendfulReference = [float(x) for x in lg['reference']]
   if mode == MODE_RIGHT:
     builder.blendfulTarget = [float(x) for x in lg['target']]
-    builder.blendfulDrawnTarget = [float(x) for x in lg['drawn_target']]  # A8 (a): what the cyan line shows
+    # A8 (a): what the cyan line shows; the driver line moves the line steered to, so the drawn line moves with it (interface = behaviour)
+    d_drv = float(ctl.driver.delta)
+    builder.blendfulDrawnTarget = [float(x) + d_drv if d_drv != 0.0 else float(x) for x in lg['drawn_target']]

@@ -108,7 +108,9 @@ class ModelsLayout(Widget):
                              " lane, following the right line or road edge at the gaps below (never left of the lane center). In Right line" +
                              " the nudge toward lane center is given only where both lane lines are clear, or while the left blinker is on." +
                              " Keep Right gives way within about a second while you hold the wheel against it, and comes back as smoothly" +
-                             " after you let go. The cyan line is as strong as Keep Right's pull.")
+                             " after you let go. If you clearly hold a different line for a few seconds, Blendful slowly moves its line there" +
+                             " until little hand force is needed, keeps it for about 300 m after you let go, then slowly returns (sooner at" +
+                             " a blinker, junction or lane change). The cyan line is as strong as Keep Right's pull.")
     self.blendful_selector = multiple_button_item_sp(tr("Blendful (Alpha)"), self._blendful_desc,
                                                      [tr("Off"), tr("Regular"), tr("Right line")], 0, style.BUTTON_ACTION_WIDTH,
                                                      callback=self._on_blendful_selected, inline=False)
