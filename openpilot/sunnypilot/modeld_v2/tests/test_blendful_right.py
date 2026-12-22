@@ -1258,9 +1258,18 @@ class TestFilterScaleK1:
   def test_the_model_speed_shift_has_no_signed_bias_within_a_few_cm(self, s):
     assert abs(self.circle_bias(s, s)) < 0.03
 
-  def test_shifting_by_vego_would_bias_toward_the_outside(self):
-    # (review R5-2) for s > 1 the vEgo shift leaves the estimate on the OUTSIDE of a right curve (y right-positive: y_est - y_true < 0)
+  def test_shifting_by_vego_would_bias_toward_the_outside(self, monkeypatch):
+    # (review R5-2) for s > 1 the vEgo shift leaves the estimate on the OUTSIDE of a right curve (y right-positive: y_est - y_true < 0).
+    # Keep Right C2 + filter (22 Dec 2026): this documents the first-order filter (pinned, whatever the default); Brown's filter (option) learns the steady
+    # drift a wrong shift causes and keeps most of the bias out (test_brown_keeps_the_wrong_shift_bias_out)
+    monkeypatch.setattr(br, 'INPUT_TIME_FILTER', 'first')
     assert self.circle_bias(1.05, 1.0) < -0.1
+
+  def test_brown_keeps_the_wrong_shift_bias_out(self, monkeypatch):
+    monkeypatch.setattr(br, 'INPUT_TIME_FILTER', 'first')
+    first = self.circle_bias(1.05, 1.0)
+    monkeypatch.setattr(br, 'INPUT_TIME_FILTER', 'brown')
+    assert abs(self.circle_bias(1.05, 1.0)) < 0.5 * abs(first)
 
   def test_true_frame_interval_is_used(self):
     f, g = InputFilter(), InputFilter()
@@ -1688,7 +1697,10 @@ class TestScaleHypotheses:
     ('H_axis', 1.05, 'design', -0.16, -0.08), ('H_axis', 0.95, 'design', 0.08, 0.16),
     ('H_vego', 1.05, 'design', -0.01, 0.01), ('H_vego', 0.95, 'design', -0.01, 0.01),
   ])
-  def test_right_line_filter_bias_at_L(self, world, s, variant, lo, hi):
+  def test_right_line_filter_bias_at_L(self, world, s, variant, lo, hi, monkeypatch):
+    # Keep Right C2 + filter (22 Dec 2026): the 2 x 2 case of the first-order filter (Brown's filter learns the steady drift and keeps most
+    # of a wrong hypothesis' bias out, TestFilterScaleK1)
+    monkeypatch.setattr(br, 'INPUT_TIME_FILTER', 'first')
     rl = RightLineBlendful(rotation_scale=variant)
     for _ in range(400):
       res = rl.update(k1_world(world, s), 14.0, True, 1 / 100, 0.0, RightInputs())

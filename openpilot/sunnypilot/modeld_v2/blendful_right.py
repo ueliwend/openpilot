@@ -103,6 +103,26 @@ DRIVER_YIELD_TORQUE = (30.0, 120.0)  # (1e9, 2e9) switches B3c off (factor 1 alw
 # round 2 S1: a fixed 1e-4 1/m was a 22 cm shift at 120 km/h and raised the thresholds there)
 DRIVER_YIELD_SIGN_SHIFT = 0.01  # m
 DRIVER_YIELD_TAU_RISE = SMOOTH_STAGE_TAU  # s, first stage of the return after the let-go (the fast return, owner 18 Dec 14:05)
+# Keep Right C2 shape + line filter (owner 22 Dec 2026 00:19; inster-dev results/2026-12-22_keep_right_c2_filter):
+# (1) INPUT_TIME_FILTER 'brown': the four motion compensated input filters (lines, edges) keep a level and a drift per point (Brown's
+#     double exponential, discount exp(-dt / MEAS_TAU) per frame) instead of the first-order MEAS_TAU filter: a line whose position the
+#     model revises steadily is followed without the first-order filter's 0.5 s delay (no lag on a steady drift), a constant passes
+#     unchanged.  'first' = the first-order filter as before, the DEFAULT: on the drives Brown's filter weakened Keep Right's pull by
+#     22 % and shifted the line left (D < -5 cm) more often (16 -> 17 % of frames; push 3+ drives 20 -> 23 %), the kind of shift drivers
+#     correct (inster-dev results/2026-12-18_steering_corrections_by_kind); kept selectable for the owner's decision.
+# (2) FINAL_SHAPE: while the right-line instance runs and no radar clearance yield or hand-over holds, the final limiter's rate limits
+#     (BUILD away from 0, RELEASE / FADING_RELEASE toward 0) become an S-shaped transition: the delivered correction's rate follows the
+#     rate that closes the error in one frame, within those limits and a braking curve, and may change by at most its largest rate limit /
+#     SHAPE_SNAP_TIME per second (the same both ways, so jitter does not bias it).  A target that moves within the limits with a slowly
+#     changing rate is followed without lag, as before; a step or frame-to-frame jitter no longer steps the rate (curvature C1 in time,
+#     heading C2).  Mode Regular, the yields and the hand-over keep the limiter as before (no growth toward an obstacle is carried on by a
+#     rate); the rate they deliver is kept, so the next shaped frame starts from it.  False = the limiter as before everywhere.
+INPUT_TIME_FILTER = 'first'
+FINAL_SHAPE = True
+SHAPE_TAU = 0.05  # s, one frame
+SHAPE_SNAP_TIME = 0.5  # s: the largest rate limit is reached at the earliest after this
+SHAPE_BRAKE = 0.5  # the braking curve's deceleration, share of the rate's change limit (no overshoot of a step)
+SHAPE_DONE = 1e-7  # 1/m: within this of the target with a rate below this per frame the shaper sits on the target (a release ends at 0)
 AUTHORITY_LIMITED_TIME = 2.0  # s: Regular delivered while T_RL is right of the centre this long -> 'authority-limited' (C611-2)
 # measurement-filter rotation lever (B2, rev 6.3): "design" = lever x (scale 1, default); "model_axis" = lever x vEgo / v_x(0)
 ROTATION_SCALES = ("design", "model_axis")
@@ -164,6 +184,15 @@ def quad_interp(xq, xs, ys):
           y2 * (xq - x0) * (xq - x1) / ((x2 - x0) * (x2 - x1)))
 
 
+def shaped_rate(rate: float, e: float, r_up: float, r_dn: float, acc: float, dt: float) -> float:
+  """One frame of the S-shaped transition (FINAL_SHAPE) toward a target e away (e = target - value); returns the new rate.  The wanted rate
+  closes e within SHAPE_TAU, within [-r_dn, r_up] and the braking curve sqrt(2 SHAPE_BRAKE acc |e|) (it can still arrive without
+  overshoot); the rate moves to it by at most acc dt per frame, so it never steps."""
+  r_brk = float(np.sqrt(2.0 * SHAPE_BRAKE * acc * abs(e)))
+  want = float(np.clip(e / SHAPE_TAU, -min(r_dn, r_brk), min(r_up, r_brk)))
+  return rate + float(np.clip(want - rate, -acc * dt, acc * dt))
+
+
 def gap_for_speed(v_ego: float, low: float, high: float) -> float:
   return float(np.interp(v_ego, GAP_SPEEDS, (low, high)))
 
@@ -190,6 +219,7 @@ class InputFilter:
     self.coast = False
     self.reinit = False
     self.step = np.zeros(NX)  # on a re-initialisation (or coast expiry) frame: the jump of the estimate against its own prediction
+    self.slope = np.zeros(NX)  # INPUT_TIME_FILTER 'brown': the estimate's own drift, m/s per point (carried along the lane)
 
   def predict(self, vx0: float, yaw_rate: float, dt: float = DT_MDL, scale: float = 1.0) -> np.ndarray:
     return motion_predict(self.y, vx0, yaw_rate, dt, scale)
@@ -208,10 +238,20 @@ class InputFilter:
       self.innovation = y_meas - pred
       if q_meas >= COAST_Q:
         self.gap, self.coast = 0.0, False
-        self.y = pred + alpha * q_meas * self.innovation
+        if INPUT_TIME_FILTER == 'brown':  # level and drift, discount lam per frame (no lag on a steady drift)
+          lam = float(np.exp(-dt / self.tau))
+          slope = np.interp(X_IDXS + vx0 * dt, X_IDXS, self.slope)
+          pred = pred + slope * dt
+          self.y_pred = pred
+          self.innovation = y_meas - pred
+          self.y = pred + (1.0 - lam ** 2) * q_meas * self.innovation
+          self.slope = slope + (1.0 - lam) ** 2 * q_meas * self.innovation / dt
+        else:
+          self.y = pred + alpha * q_meas * self.innovation
         self.q = q_meas
       else:
         self.gap += dt
+        self.slope = np.zeros(NX)
         if self.gap <= COAST_MAX:
           self.coast = True
           self.y = pred
@@ -223,6 +263,7 @@ class InputFilter:
       self.y = np.array(y_meas, dtype=float)
       self.y_pred = self.y.copy()
       self.innovation = np.zeros(NX)
+      self.slope = np.zeros(NX)
       self.coast = False
       if q_meas > REINIT_Q:
         self.initialized, self.reinit, self.gap = True, True, 0.0
@@ -1406,6 +1447,7 @@ class BlendfulCorrection:
     self.right = right if right is not None else RightLineBlendful()
     self.mode = MODE_OFF
     self.c = 0.0  # delivered instantaneous correction after the limiter (1/m); always finite (S3)
+    self.c_rate = 0.0  # its rate over the last frame, 1/(m s) (FINAL_SHAPE)
     self.k0 = 0.0
     self.gain = 1.0  # F of the last frame with a finite plan speed
     self.v_limit = 1.0  # the last finite speed, for the limiter on a frame without one (S3)
@@ -1426,12 +1468,28 @@ class BlendfulCorrection:
   def releasing(self) -> bool:
     return self.c != 0.0
 
-  def _limit(self, target: float, v: float, release: float) -> float:
+  def _limit(self, target: float, v: float, release: float, shaped: bool = False) -> float:
+    """The final limiter: the correction moves at most BUILD / v^2 away from 0 and release / v^2 toward 0 per second.  shaped (FINAL_SHAPE,
+    only while the right-line instance runs and no yield or hand-over holds): the same limits as an S-shaped transition.  Otherwise the
+    limiter as before, with the rate it delivered kept for the next shaped frame (no rate step at the change)."""
     vv = max(v, 1.0)
+    k = self.c
+    if FINAL_SHAPE and shaped:
+      j_build, j_rel = BUILD / vv ** 2, release / vv ** 2  # 1/(m s)
+      r_up = j_rel if k < 0.0 else j_build
+      r_dn = j_rel if k > 0.0 else j_build
+      e = float(target) - k
+      r = shaped_rate(self.c_rate, e, r_up, r_dn, max(r_up, r_dn) / SHAPE_SNAP_TIME, DT_MDL)
+      k_new = k + r * DT_MDL
+      if abs(float(target) - k_new) < SHAPE_DONE and abs(r) * DT_MDL < SHAPE_DONE:
+        k_new, r = float(target), 0.0
+      self.c_rate = r
+      return float(k_new)
     build = BUILD / vv ** 2 * DT_MDL
     rel = release / vv ** 2 * DT_MDL
-    k = self.c
-    return float(np.clip(target, max(k - rel, -build) if k > 0 else k - build, min(k + rel, build) if k < 0 else k + build))
+    k_new = float(np.clip(target, max(k - rel, -build) if k > 0 else k - build, min(k + rel, build) if k < 0 else k + build))
+    self.c_rate = (k_new - k) / DT_MDL
+    return k_new
 
   def update(self, mo: dict, v_ego: float, active: bool, model_curvature: float, lat_action_t: float, mode: int,
              p: RightInputs | None = None) -> float:
@@ -1468,8 +1526,8 @@ class BlendfulCorrection:
 
   def _update(self, mo: dict, v_ego: float, active: bool, model_curvature: float, lat_action_t: float, mode: int, p: RightInputs) -> float:
     self.invalid = False
-    if not np.isfinite(self.c):
-      self.c = 0.0
+    if not np.isfinite(self.c) or not np.isfinite(self.c_rate):
+      self.c, self.c_rate = 0.0, 0.0
     if np.isfinite(v_ego):
       self.v_limit = max(float(v_ego), 1.0)
     v_lim = self.v_limit
@@ -1565,8 +1623,11 @@ class BlendfulCorrection:
       # in its own yield, without waiting for upstream's detector or the radar (review of rev 6.15, B6 text)
       c_target = 0.0
       self.cap_active = True
-    c_new = self._limit(c_target, v_lim, release)
+    # FINAL_SHAPE: shaped while the right-line instance runs, outside the radar clearance yield's no-growth phase and the hand-over
+    c_new = self._limit(c_target, v_lim, release, shaped=right_runs and not (res.no_growth or self.hand_over))
     self.c = c_new if np.isfinite(c_new) else 0.0
+    if not np.isfinite(c_new):
+      self.c_rate = 0.0
     if self.hand_over_counting:  # from the latch until c has reached 0 or the hand-over ended, whichever is first (then kept)
       self.hand_over_time += float(p.frame_dt) if 0.2 * DT_MDL <= p.frame_dt <= 5.0 * DT_MDL else DT_MDL  # the instance's clamped dt
       self.hand_over_counting = self.hand_over and self.c != 0.0
