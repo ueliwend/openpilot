@@ -209,12 +209,119 @@ def test_finish_without_overshoot_from_rolling():
   assert max(accs[:int(4.0 / DT_MDL)]) <= 0.45                  # gentle at rolling speed (0.4 + the profile's slow rise)
 
 
-def test_consent_follows_model_braking_at_once():
+def braking_run(f, ramp=1.5, low=-1.5, stop_at=None, n=60):
+  """the model starts braking at 0.25 s: request (= its term) falls at `ramp` m/s^3 to `low`; -> outputs, lifts, unlimited lifts"""
+  outs, lifts, raws = [], [], []
+  for k in range(n):
+    t = k * DT_MDL
+    a = max(low, -ramp * max(t - 0.25, 0.0))
+    stop = stop_at is not None and t >= stop_at
+    outs.append(f.update(sm_for(15.0, stop=stop), True, True, a, a, 25.0, True))
+    lifts.append(f.extra)
+    raws.append(f.raw)
+  return np.array(outs), np.array(lifts), np.array(raws)
+
+
+def unlimited(monkeypatch):
+  monkeypatch.setattr(frp_mod, 'R_DROP', 1e9)
+  monkeypatch.setattr(frp_mod, 'S_DROP', 1e12)
+
+
+def test_lift_removal_has_no_jerk_step(monkeypatch):
+  """the jerk fix (owner 22 Dec 2026): the model drops its request 1.5 m/s^2 within 1 s; the lift is removed at most R_DROP faster
+  than the model's own term falls (no jerk spike), with the removal rate changing at up to S_DROP, and it is gone within ~0.6 s"""
+  out, lift, raw = braking_run(opened())
+  j = np.diff(out) / DT_MDL
+  assert np.max(-j) <= 1.5 + frp_mod.R_DROP + 1e-6              # model's own rate + 2.5 m/s^3
+  assert np.max(np.abs(np.diff(j))) <= 1.5 + frp_mod.S_DROP * DT_MDL + 0.05   # the model's own jerk step + one S_DROP frame
+  assert np.all(lift >= raw - 1e-12)                            # never removed faster than without the limit
+  assert np.all(np.diff(lift)[lift[1:] > raw[1:]] <= 1e-12)     # never rises while it limits
+  i0 = np.argmax(raw < 1e-9)                                    # consent gone (request -0.5)
+  i1 = np.argmax(lift < 1e-9)
+  assert 0.15 <= (i1 - i0) * DT_MDL <= 0.6                      # the lift's extra time (-> extra speed: RESULT)
+  assert out[-1] == pytest.approx(-1.5)                         # then the model's term alone
+  unlimited(monkeypatch)
+  out_u, lift_u, _ = braking_run(opened())
+  assert np.max(-np.diff(out_u) / DT_MDL) > 8.0                 # without the limit: the jerk spike of push 8 (RESULT warning 5)
+  assert np.trapezoid(lift - lift_u) * DT_MDL < 0.3             # extra speed from the slower removal < 0.3 m/s (~1 km/h)
+
+
+def test_should_stop_fades_the_lift():
+  out, lift, _ = braking_run(opened(), ramp=0.0, low=0.0, stop_at=0.25)
+  j = np.diff(out) / DT_MDL
+  assert np.max(-j) <= frp_mod.R_DROP + 1e-6 and np.max(np.abs(np.diff(j))) <= frp_mod.S_DROP * DT_MDL * 1.5 + 1e-6
+  assert lift[int(0.25 / DT_MDL)] > 1.0 and lift[int(1.0 / DT_MDL)] == 0.0
+
+
+def test_lift_gives_way_when_the_model_rises(monkeypatch):
+  """the model's own term rising fast (up to the profile): the lift shrinks with it at once, the output is the unlimited one"""
+  def run():
+    f = opened()
+    outs = []
+    for k in range(40):
+      a = min(1.5, 6.0 * max(k * DT_MDL - 0.25, 0.0))
+      outs.append(f.update(sm_for(15.0), True, True, a, a, 25.0, True))
+    return np.array(outs)
+  lim = run()
+  unlimited(monkeypatch)
+  assert np.array_equal(lim, run())
+
+
+def test_removal_with_the_model_term_rising_while_its_request_falls(monkeypatch):
+  """on the car the model term (a_e2e, after Acceleration Boost) and the request (a_model, consent) differ: the request falls to -0.8
+  while the term rises 0 -> 0.8. The rise allowance must not keep the output up: it never rises while the limit acts, the lift is
+  never below the unlimited one, and it is gone within 0.6 s"""
   f = opened()
-  f.update(sm_for(15.0), True, True, -0.2, -0.2, 25.0, True)
-  e1 = f.extra
-  f.update(sm_for(15.0), True, True, -0.5, -0.5, 25.0, True)   # also closes the request gate; c is 0 at once
-  assert e1 > 0.5 and f.extra == 0.0
+  outs, lifts, raws = [], [], []
+  for k in range(40):
+    t = k * DT_MDL
+    a_model = max(-0.8, -1.6 * max(t - 0.25, 0.0))
+    a_e2e = min(0.8, 1.6 * max(t - 0.25, 0.0))
+    outs.append(f.update(sm_for(15.0), True, True, a_model, a_e2e, 25.0, True))
+    lifts.append(f.extra)
+    raws.append(f.raw)
+  outs, lifts, raws = np.array(outs), np.array(lifts), np.array(raws)
+  limiting = lifts[1:] > raws[1:] + 1e-12
+  assert limiting.any()
+  assert np.all(np.diff(outs)[limiting] <= 1e-12)
+  assert np.all(lifts >= raws - 1e-12)
+  i0 = np.argmax(raws < 1e-9)
+  i1 = np.argmax(lifts < 1e-9)
+  assert 0 < i1 and (i1 - i0) * DT_MDL <= 0.6
+
+
+def test_removal_limit_is_transparent_without_cuts(monkeypatch):
+  """gates flipping and a gently varying request (no fast consent cut): bit-identical to the unlimited lift"""
+  def run():
+    f = FreeRoadPickup()
+    rng = np.random.default_rng(3)
+    bp, outs = 0.02, []
+    for k in range(int(120.0 / DT_MDL)):
+      if k > 120 and rng.random() < 0.03:
+        bp = 0.15 if bp < 0.1 else 0.02
+      a = 0.2 * np.sin(k * DT_MDL * 0.7)
+      outs.append(f.update(sm_for(15.0, bp=bp), True, True, a, a, 25.0, True))
+    return np.array(outs)
+  lim = run()
+  unlimited(monkeypatch)
+  assert np.array_equal(lim, run())
+
+
+def test_removal_limit_random_requests():
+  """random requests incl. hard cuts and shouldStop: finite, the lift >= 0 and >= the unlimited lift, never rising while it limits,
+  the output's fall beyond the model's own fall <= R_DROP"""
+  f = opened()
+  rng = np.random.default_rng(11)
+  a, prev_out, prev_a = 0.0, None, None
+  for k in range(4000):
+    if rng.random() < 0.05:
+      a = float(rng.uniform(-2.0, 1.0))
+    stop = rng.random() < 0.01
+    out = f.update(sm_for(15.0, stop=stop), True, True, a, a, 25.0, True)
+    assert np.isfinite(out) and f.extra >= f.raw - 1e-12 and f.extra >= 0.0
+    if prev_out is not None:
+      assert (out - prev_out) - min(a - prev_a, 0.0) >= -frp_mod.R_DROP * DT_MDL - 1e-9
+    prev_out, prev_a = out, a
 
 
 class FakeRb:

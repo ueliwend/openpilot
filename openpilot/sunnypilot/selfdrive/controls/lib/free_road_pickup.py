@@ -13,6 +13,11 @@ pick-up profile toward the target speed:
   w (0..1): smootherstep of a phase that rises at up to 1/T_ON per s while every gate holds and falls at up to 1/T_OFF while one
      fails; the phase velocity is itself rate-limited, so a gate that flips mid-ramp reverses it without a jerk step (speed C2).
   c (0..1): the model's consent, smootherstep of its (smoothed) request over [-0.5, -0.1] m/s^2; 0 when the model says stop.
+  Removal limit (owner 22 Dec 2026 00:06, RESULT warning 5 of the build): when c falls (the model starts braking, or says stop) the
+     lift is not dropped at once but removed at most R_DROP faster than the model's own term falls, and that removal rate builds up
+     and fades at up to S_DROP (no jerk step; it lands on the unlimited lift with matching rate). The lift gives way freely when the
+     model's own term rises, and it never exceeds the unlimited lift's earlier value: it only delays the removal, by about 0.25 s
+     for a full 1.2 m/s^2 lift (removed in ~0.55 s instead of ~0.3 s; shouldStop: instead of one cycle).
 Gates (all; binary, they only move w; together they must hold T_DWELL = 1 s before the ramp starts, any one closes it at once):
   setting on, openpilot longitudinal engaged, no gas; speed >= V_ROLL (stays open down to V_ROLL_OFF); target speed > speed + 1.0
   m/s (stays open down to + 0.3); no target of the known-distance rule (mapped roundabout / map curve) in the last cycle;
@@ -51,6 +56,8 @@ REQ_GATE = -0.3              # m/s^2
 CONSENT = (-0.5, -0.1)       # m/s^2
 LEAD_PROB = 0.5
 T_PLAN = 6.0                 # s: the model's planned speed checked here
+R_DROP = 2.5                 # m/s^3: the lift falls at most this much faster than the model's own term (jerk fix, owner 22 Dec)
+S_DROP = 20.0                # m/s^4: how fast that removal rate builds up and fades (1 m/s^3 per 0.05 s cycle)
 V_SET_ON, V_SET_OFF = 1.0, 0.3   # m/s: the target-speed gate opens with the target this far above the speed and closes this close to it
                                  # (review round 1: hysteresis, so a speed sagging just under the set speed does not flip the gate)
 # What the car can deliver (twin's note 21 Dec 10:15; review round 1): the profile is capped smoothly by a conservative traction-power
@@ -153,10 +160,31 @@ class FreeRoadPickup:
     self.target_ok = False
     self.closed = G_OFF
     self.a_max = self.a_p = self.consent = 0.0
+    self.raw = self.lift_v = 0.0
+    self.a_e2e_prev = None
+
+  def limit_removal(self, raw: float, a_e2e: float) -> float:
+    """-> the lift to add: raw (the unlimited lift) while it does not fall faster than the removal limit allows, else a lift that
+    falls from its last value at up to R_DROP beyond the model term's own rise, with that rate changing at up to S_DROP and easing
+    onto raw (time-optimal approach) so it lands with raw's rate: no jerk step, never above the last value while limiting."""
+    rise = 0.0 if self.a_e2e_prev is None else max(a_e2e - self.a_e2e_prev, 0.0)   # the model's own rise: the lift gives way freely
+    self.a_e2e_prev = a_e2e
+    base = self.extra - rise
+    v_raw = min((raw - self.raw + rise) / self.dt, 0.0)
+    self.raw = raw
+    if raw < base:
+      target = max(v_raw - math.sqrt(2.0 * S_DROP * (base - raw)), -R_DROP)
+      dv = S_DROP * self.dt
+      self.lift_v = max(self.lift_v + min(max(target - self.lift_v, -dv), dv), -R_DROP)
+      lift = base + self.lift_v * self.dt
+      if lift > raw:
+        return lift
+    self.lift_v = max(v_raw, -R_DROP)
+    return raw
 
   def update(self, sm, enabled: bool, engaged: bool, a_model: float, a_e2e: float, v_target: float, map_clear: bool,
              known_target: bool = False) -> float:
-    """-> the model term with the pick-up's lift (a_e2e unchanged while w == 0).
+    """-> the model term with the pick-up's lift (a_e2e unchanged while w == 0 and a limited removal has run out).
     a_model: the model's request as the planner received it; a_e2e: the model term after Acceleration Boost; known_target: the
     known-distance rule had a target last cycle (mapped roundabout or map curve ahead: no lift toward it)."""
     if not engaged:
@@ -209,12 +237,11 @@ class FreeRoadPickup:
       self.phase = min(max(self.phase, 0.0), 1.0)
       self.pdot = 0.0
     self.w = smootherstep(self.phase)
-    if self.w <= 0.0:
-      self.extra = 0.0
-      return a_e2e
-
-    self.a_max = a_ceiling(v)
-    self.a_p = softmin(self.a_max, K_FIN * (v_target - v))
-    self.consent = 0.0 if md.action.shouldStop else smootherstep((a_model - CONSENT[0]) / (CONSENT[1] - CONSENT[0]))
-    self.extra = self.w * self.consent * softplus(self.a_p - a_e2e)
-    return a_e2e + self.extra
+    raw = 0.0
+    if self.w > 0.0:
+      self.a_max = a_ceiling(v)
+      self.a_p = softmin(self.a_max, K_FIN * (v_target - v))
+      self.consent = 0.0 if md.action.shouldStop else smootherstep((a_model - CONSENT[0]) / (CONSENT[1] - CONSENT[0]))
+      raw = self.w * self.consent * softplus(self.a_p - a_e2e)
+    self.extra = self.limit_removal(raw, a_e2e)
+    return a_e2e + self.extra if self.extra > 0.0 else a_e2e
