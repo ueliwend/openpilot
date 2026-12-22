@@ -225,7 +225,7 @@ sections:
   - key: SmartCruiseControlVision
     widget: toggle
     title: Vision
-    description: "Slow down for curves the driving model sees ahead: smooth braking that starts at a known distance before the curve, to a comfortable curve speed."
+    description: Use vision path predictions to estimate the appropriate speed to drive through turns ahead.
     visibility:
     - type: any
       conditions:

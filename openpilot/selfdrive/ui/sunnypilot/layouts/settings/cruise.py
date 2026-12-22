@@ -51,7 +51,7 @@ class CruiseLayout(Widget):
 
     self.scc_v_toggle = toggle_item_sp(
       title=tr("Smart Cruise Control - Vision"),
-      description=tr("Slow down for curves the driving model sees ahead: smooth braking that starts at a known distance before the curve, to a comfortable curve speed."),
+      description=tr("Use vision path predictions to estimate the appropriate speed to drive through turns ahead."),
       param="SmartCruiseControlVision")
 
     self.scc_m_toggle = toggle_item_sp(

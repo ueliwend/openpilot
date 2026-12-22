@@ -353,19 +353,11 @@ struct LongitudinalPlanSP @0xf35cc4560bbf6ec2 {
     runnerUpSource @16 :KnownDistanceSource;
     runnerUpA @17 :Float32;
     targets @18 :UInt16;      # targets known this cycle
-    modelCurve @19 :ModelCurve;
 
     enum KnownDistanceSource {
       none @0;
       roundabout @1;
       mapCurve @2;
-      modelCurve @3;          # curve speed from the driving model's path (Inster O5)
-    }
-
-    struct ModelCurve {
-      vTarget @0 :Float32;      # m/s of the confirmed curve point ahead (0 = none)
-      distance @1 :Float32;     # m to it
-      vHere @2 :Float32;        # m/s curve speed of the model's present curvature (0 = straight)
     }
 
     struct Roundabout {
