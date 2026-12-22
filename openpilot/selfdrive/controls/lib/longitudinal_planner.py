@@ -119,7 +119,8 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
       self.follow_band.weight(sm['radarState'].leadOne, v_ego, get_T_FOLLOW(sm['selfdriveState'].personality), STOP_DISTANCE,
                               reset_state)
       self.mpc.band_lead = self.follow_band.mpc_lead()
-    self.mpc.update(sm['radarState'], personality=sm['selfdriveState'].personality)
+    self.mpc.update(sm['radarState'], personality=sm['selfdriveState'].personality, v_ego_meas=v_ego,
+                    standstill=sm['carState'].standstill)
 
     self.v_desired_trajectory = np.interp(CONTROL_N_T_IDX, T_IDXS_MPC, self.mpc.v_solution)
     self.a_desired_trajectory = np.interp(CONTROL_N_T_IDX, T_IDXS_MPC, self.mpc.a_solution)

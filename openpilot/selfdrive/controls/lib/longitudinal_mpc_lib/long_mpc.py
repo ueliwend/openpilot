@@ -360,7 +360,7 @@ class LongitudinalMpc:
     lead_xv = self.extrapolate_lead(x_lead, v_lead, a_lead, a_lead_tau)
     return lead_xv
 
-  def update(self, radarstate, personality=log.LongitudinalPersonality.standard):
+  def update(self, radarstate, personality=log.LongitudinalPersonality.standard, v_ego_meas=None, standstill=False):
     t_follow = get_T_FOLLOW(personality)
 
     lead_xv_0 = self.process_lead(radarstate.leadOne)
@@ -377,7 +377,7 @@ class LongitudinalMpc:
     v0 = self.x0[1]
     desired_now = get_safe_obstacle_distance(v0, t_follow)
     for i, (lead, obstacle) in enumerate(((radarstate.leadOne, lead_0_obstacle), (radarstate.leadTwo, lead_1_obstacle))):
-      self.stop_gap_shift[i] = self.stop_gap[i].update(lead, v0, obstacle[0], desired_now, STOP_DISTANCE)
+      self.stop_gap_shift[i] = self.stop_gap[i].update(lead, v0, obstacle[0], desired_now, STOP_DISTANCE, v_ego_meas, standstill)
     # a lead held by stop_gap (near, still, lost by the radar) is taken as standing: no extrapolation of the camera's speed
     if self.stop_gap[0].held:
       lead_0_obstacle = np.full_like(lead_0_obstacle, lead_xv_0[0, 0])
