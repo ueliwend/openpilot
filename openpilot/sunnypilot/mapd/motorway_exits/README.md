@@ -5,9 +5,10 @@
 `../motorway_exits.py` in mapd_manager (liveMapDataSP.motorwayExitAhead*); selfdrived plays the road-edge lane-change alert without
 its sound when an exit is within 600 m ahead on the signalled side.
 
-Built by inster-dev `tools/motorway_exits/build_list.py` from data release `osm-roads-ch-at-2026-11-11` (roads.dat SHA-256
-d663a7045d7d8f427e026633c13c0a82fa0f5bb6e54d5f8ac6a6400fba038f13); 1966 exits (1904 right, 62 left), 79772 samples; file SHA-256
-82b7e717eb5afb71a5fb13324f08e9d9cf5bba406081e7e9b83433f380117161 (same bytes with 1 or 8 workers). Data release with the same file:
-`motorway-exits-ch-at-2026-11-11` (inster-dev). Design and checks: inster-dev results/2026-12-18_exit_lane_change_av_plus.
+Built by inster-dev `tools/motorway_exits/build_list.py` (via `tools/map_lists/refresh.sh`) from data release
+`osm-roads-ch-at-2026-12-20` (roads.dat SHA-256 1a2de69927c82a7a19b1c0e06d702fd725bb4d37224922352c95ed7e7547461d); 1967 exits
+(1905 right, 62 left), 79813 samples; file SHA-256 c1f58f8904b8af5c3ff744dff62dc0afced34d8512488338d3de61c2ebb59ea4 (the same
+input gives the same bytes). Data release with the same file: `motorway-exits-ch-at-2026-12-20` (inster-dev). Design and checks:
+inster-dev results/2026-12-18_exit_lane_change_av_plus; refresh: results/2026-12-22_map_lists_refresh.
 
 Map data (c) OpenStreetMap contributors, ODbL 1.0 (https://www.openstreetmap.org/copyright).
