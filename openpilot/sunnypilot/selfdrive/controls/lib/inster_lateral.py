@@ -554,6 +554,151 @@ def freeze_angle_integrator(steering_pressed: bool, limit_direction: int, e: flo
   return (limit_direction > 0) == (e < 0.0)
 
 
+# ---------------------------------------------------------------------------------------------------------------------------------
+# Cooperative steering with the driver's torque (owner 22 Dec 2026 01:14: "if i hold against the controller, it should'nt buil up, it
+# also should not drop it (unless i really completely overrule it, in which case it should drop smooth but fast), it should instead keep
+# it ... steer togehter, correcting each other, but not against each other"; inster-dev results/2026-12-22_cooperative_steering).
+# Before: below carState.steeringPressed (|steeringTorque| > 150 raw for 5 frames) P, I and D acted at full strength on the error the
+# driver's hand creates; the integrator wound against him (LOG: median 26 raw per hold, see the results) and P pushed back; at
+# steeringPressed the integrator froze and D dropped to 0 in one step, P stayed. Now four factors, each continuous in value and rate (two
+# first-order stages; so the request has no step in its value or rate and the car's heading stays C2), each acting only on a part that
+# pushes against the driver (review round 1: a factor on the sum P + I + D could remove P's help or keep P's push-back when I dominates):
+#   g      P x (1 - (1 - g) w_p). g = 1 - smoothstep((torque against P - COOP_TORQUE[0]) / (COOP_TORQUE[1] - COOP_TORQUE[0]));
+#          "against P" = the driver's torque opposite to P at full strength, kp(v) e (torque x P / (|P| + COOP_P_EPS), positive part).
+#          w_p = smoothstep(2 x direction), direction = P / (|P| + COOP_P_EPS) x m / (|m| + COOP_TORQUE[0]), m = his torque through a
+#          slower first-order filter (COOP_DIR_TAU, the side he has been pushing to): P that helps the driver (the wheel crossed to the
+#          far side of the plan) is not reduced from the step it turns (review round 2: g's return alone kept it reduced for 0.3-0.6 s;
+#          the change is continuous because P passes 0 there), while at a let-go m keeps his side for a while and P returns with g's
+#          smooth rise (gates on the instantaneous torque brought P back as fast as his hand let go: request steps 15-58 raw per 10 ms
+#          in the SIM). When he reverses his torque with P large, P's now-helpful part is held back for about 0.18 s (the gate waits ~0.14 s,
+#          then moves over ~0.07 s; review round 3: up to 41 raw, request steps 4-6 raw per 10 ms).
+#   g_i    the integrator's update x (1 - (1 - g_i) w): g_i = 1 - smoothstep((|torque| - COOP_I_TORQUE[0]) / (COOP_I_TORQUE[1] -
+#          COOP_I_TORQUE[0])) through faster stages (COOP_I_TAU_FALL; back with COOP_TAU_RISE), w = smoothstep(torque against the
+#          update / COOP_I_TORQUE[0]), the update against the driver when it moves the request away from his side (torque x e / (|e| +
+#          COOP_E_EPS), positive part; e = the wheel-angle error the update integrates). So the integrator holds (no wind-up, no drop)
+#          while he holds against it, from a lower band than P (the build-up is what the owner feels first; LOG: in typical 40-100 raw
+#          holds) and unwinds toward him at the full rate. The gate w switches only where e is within COOP_E_EPS of 0, where the update
+#          itself is ~0: the integrator's rate stays continuous.
+#   g_prs  D x g_prs: the earlier "D = 0 while steeringPressed", made continuous (fast fall, COOP_PRESSED_TAU_FALL per stage). D is not
+#          faded below the threshold (it damps the wheel, LOG: median 0 raw against the driver in holds).
+#   g_out  the whole request x g_out: full override. g_out = 1 - smoothstep((torque against the controller's own request -
+#          COOP_FULL_TORQUE[0]) / (COOP_FULL_TORQUE[1] - COOP_FULL_TORQUE[0])); "against the request" = the driver's torque opposite to
+#          the PID's unfaded output of the last step (the faded one would lose its sign and bring the request back). Fades fast
+#          (COOP_FULL_TAU_FALL per stage), comes back smoothly after the let-go (COOP_FULL_TAU_RISE per stage). The integrator stays
+#          frozen while pressed, as before (kept, not dropped). Turning further in the direction the controller already steers is no
+#          override: nothing fades.
+# Feed-forward, the stiction term, the MPC's feed-forward shift and the held I stay, so the controller keeps its share and the two add
+# up; between the band ends both correct each other in proportion.
+# Driver-torque measure: raw carState.steeringTorque (+ left), the measure and sign of Keep Right's B3c (blendful_right.py,
+# DRIVER_YIELD_TORQUE 30 / 120 raw against Keep Right's correction), through one first-order filter (COOP_TQ_TAU). Not double counted
+# with B3c: B3c moves the TARGET (Keep Right's share of the plan gives way); this acts on how hard the controller pushes toward whatever
+# target is left. No reaction compensation: below 100 raw the wheel's rate, acceleration, angle and the request together explain 8 % of
+# the variance of steeringTorque on the archived drives (LOG), so a resting hand does not look like a hold by its motion. Its static
+# weight does: a hand resting against the integrator's update with more than COOP_I_TORQUE[0] slows its trim (review round 1 S2: the
+# measured torque grows by about 0.1 raw per raw of request, so in tight curves with a resting hand this is common).
+# Safety: the car-side limits (409 cap, 3 / 6 raw ramp, driver rule 50 x 2) and the panda are unchanged; every factor only acts on a
+# part that pushes against the driver's torque. No alert, nothing shown to the driver. Not in the logs as its own field: g =
+# torqueState.p / (kp(vEgo) e), or recomputed from carState steeringTorque and the logged terms.
+# Variant V2 (owner 22 Dec 2026 09:00, "integrator only"; inster-dev results/2026-12-22_cooperative_steering_v2): P keeps its full
+# strength (it keeps centring the driver's own steering loop; results/2026-12-22_cooperative_steering section 5, W1 / W2), so g is not
+# used: COOP_TORQUE is set beyond any measurable torque (the signal spans +-1024 raw), g stays exactly 1.0 for every torque below 1e9
+# raw (and NaN) and P x p_scale = P bit for bit. g_i, g_prs and g_out (the full-override fade) act as described. V1 (P yields too) is
+# COOP_TORQUE = (30.0, 120.0), B3c's band.
+COOP_TORQUE = (1e9, 2e9)           # raw, against P: g from 1 (at or below) to 0 (at or above); V2: off
+COOP_I_TORQUE = (20.0, 60.0)       # raw, |torque|: g_i from 1 to 0, applied to integrator updates against the driver
+COOP_FULL_TORQUE = (150.0, 250.0)  # raw, against the controller's request: g_out from 1 to 0 (the car-side driver rule cuts to 0 at 254.5)
+COOP_P_EPS = 0.05                  # m/s^2 (about 7 raw): P's smooth sign P / (|P| + eps)
+COOP_DIR_TAU = 0.3                 # s, first-order filter of the torque for P's direction gate (the side he has been pushing to)
+COOP_E_EPS = math.radians(0.02)    # rad (wheel angle): the integrator update's smooth sign e / (|e| + eps)
+COOP_OUT_EPS = 0.02                # m/s^2: the request's smooth sign
+COOP_TQ_TAU = 0.03                 # s, first-order filter of the driver torque
+COOP_TAU_FALL = 0.05               # s per stage, g toward less authority
+COOP_I_TAU_FALL = 0.02             # s per stage, g_i toward a held integrator
+COOP_TAU_RISE = 0.15               # s per stage, g back after the let-go
+COOP_PRESSED_TAU_FALL = 0.02       # s per stage, g_prs at steeringPressed
+COOP_FULL_TAU_FALL = 0.05          # s per stage, g_out at a full override
+COOP_FULL_TAU_RISE = 0.2           # s per stage, g_out back after the let-go
+
+
+class _TwoStageFactor:
+  """a factor through two first-order stages with separate time constants for falling and rising: value and rate stay continuous
+  (each stage switches its constant only where its own rate changes sign or its input steps). Starts at its first input."""
+
+  def __init__(self, dt: float, tau_fall: float, tau_rise: float):
+    self.a_fall = 1.0 - math.exp(-dt / tau_fall)
+    self.a_rise = 1.0 - math.exp(-dt / tau_rise)
+    self.reset()
+
+  def reset(self) -> None:
+    self.x1 = None
+    self.x2 = 1.0
+
+  def update(self, u: float) -> float:
+    if self.x1 is None:
+      self.x1 = self.x2 = u
+      return u
+    self.x1 += (self.a_fall if u < self.x1 else self.a_rise) * (u - self.x1)
+    self.x2 += (self.a_fall if self.x1 < self.x2 else self.a_rise) * (self.x1 - self.x2)
+    return self.x2
+
+
+class InsterDriverCooperation:
+  """the factors above, once per active step before the PID update (reset() on every inactive step: g, g_i and g_prs start at the
+  first active step's own values; g_out at 1, its measure needs a last request)."""
+
+  def __init__(self, dt: float):
+    self.dt = dt
+    self.a_tq = 1.0 - math.exp(-dt / COOP_TQ_TAU)
+    self.a_dir = 1.0 - math.exp(-dt / COOP_DIR_TAU)
+    self.f_g = _TwoStageFactor(dt, COOP_TAU_FALL, COOP_TAU_RISE)
+    self.f_i = _TwoStageFactor(dt, COOP_I_TAU_FALL, COOP_TAU_RISE)
+    self.f_prs = _TwoStageFactor(dt, COOP_PRESSED_TAU_FALL, COOP_TAU_RISE)
+    self.f_out = _TwoStageFactor(dt, COOP_FULL_TAU_FALL, COOP_FULL_TAU_RISE)
+    self.reset()
+
+  def reset(self) -> None:
+    self.tq = None
+    self.tq_dir = 0.0
+    self.f_g.reset()
+    self.f_i.reset()
+    self.f_prs.reset()
+    self.f_out.reset()
+    self.g = 1.0
+    self.g_i = 1.0
+    self.g_prs = 1.0
+    self.g_out = 1.0
+    self.i_scale = 1.0
+    self.p_scale = 1.0
+    self.against_p = 0.0
+    self.against_i = 0.0
+    self.against_out = 0.0
+
+  def update(self, steering_torque: float, steering_pressed: bool, p_full: float, e: float, last_control: float) -> None:
+    """steering_torque: carState.steeringTorque (raw, + left); p_full: this step's P at full strength, kp(v) e (m/s^2, + right); e: the
+    wheel-angle error the integrator integrates (rad, + right); last_control: the PID's unfaded output of the last active step (m/s^2,
+    + right; 0 on the first). Sets p_scale (P), i_scale (the integrator's update), g_prs (D) and g_out (the whole request)."""
+    tq = steering_torque if math.isfinite(steering_torque) else 0.0
+    self.tq_dir = tq if self.tq is None else self.tq_dir + self.a_dir * (tq - self.tq_dir)
+    self.tq = tq if self.tq is None else self.tq + self.a_tq * (tq - self.tq)
+    p_full = p_full if math.isfinite(p_full) else 0.0
+    e = e if math.isfinite(e) else 0.0
+    last_control = last_control if math.isfinite(last_control) else 0.0
+    # + left torque against a + right part: the product of the torque and the part's smooth sign is positive
+    self.against_p = max(self.tq * p_full / (abs(p_full) + COOP_P_EPS), 0.0)
+    self.against_i = max(self.tq * e / (abs(e) + COOP_E_EPS), 0.0)
+    self.against_out = max(self.tq * last_control / (abs(last_control) + COOP_OUT_EPS), 0.0)
+    u = 1.0 - _smoothstep((self.against_p - COOP_TORQUE[0]) / (COOP_TORQUE[1] - COOP_TORQUE[0]))
+    u_i = 1.0 - _smoothstep((abs(self.tq) - COOP_I_TORQUE[0]) / (COOP_I_TORQUE[1] - COOP_I_TORQUE[0]))
+    u_out = 1.0 - _smoothstep((self.against_out - COOP_FULL_TORQUE[0]) / (COOP_FULL_TORQUE[1] - COOP_FULL_TORQUE[0]))
+    self.g = self.f_g.update(u)
+    direction = p_full / (abs(p_full) + COOP_P_EPS) * self.tq_dir / (abs(self.tq_dir) + COOP_TORQUE[0])
+    self.p_scale = 1.0 - (1.0 - self.g) * _smoothstep(2.0 * direction)
+    self.g_i = self.f_i.update(u_i)
+    self.i_scale = 1.0 - (1.0 - self.g_i) * _smoothstep(self.against_i / COOP_I_TORQUE[0])
+    self.g_prs = self.f_prs.update(0.0 if steering_pressed else 1.0)
+    self.g_out = self.f_out.update(u_out)
+
+
 def soft_p_sigma(e: float, v_ego: float, r_rad: float, curvature_now: float, curvature_past: float) -> float:
   """option 5's P multiplier sigma (see above) for the raw wheel-angle error e (rad) and R(v) = r_rad (rad per 1/m)"""
   vc = v_ego if v_ego > SOFT_P_V_MIN else SOFT_P_V_MIN
@@ -599,19 +744,22 @@ class InsterAnglePI(PIDController):
     self.ki_coeffs = ki
     self.kd_coeffs = kd
     self.p_sigma: float | None = None     # option 5: P multiplier of the current step (None: off)
+    self.coop = 1.0                       # cooperative steering: P x p_scale of the current step
+    self.coop_i = 1.0                     # cooperative steering: the integrator's update x i_scale
+    self.coop_d = 1.0                     # cooperative steering: D x g_prs
 
   @property
   def k_p(self):
-    kp = angle_pi_gain(self.kp_coeffs, self.speed)
+    kp = angle_pi_gain(self.kp_coeffs, self.speed) * self.coop
     return kp if self.p_sigma is None else kp * self.p_sigma
 
   @property
   def k_i(self):
-    return angle_pi_gain(self.ki_coeffs, self.speed)
+    return angle_pi_gain(self.ki_coeffs, self.speed) * self.coop_i
 
   @property
   def k_d(self):
-    return super().k_d if self.kd_coeffs is None else angle_pi_gain(self.kd_coeffs, self.speed)
+    return (super().k_d if self.kd_coeffs is None else angle_pi_gain(self.kd_coeffs, self.speed)) * self.coop_d
 
 
 class InsterWheelRateFilter:

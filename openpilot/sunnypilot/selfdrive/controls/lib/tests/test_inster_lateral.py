@@ -1433,8 +1433,10 @@ class TestInsterLateralController(OpenpilotTestCase):
     assert big > 300 and big_limited > 30               # D is not negligible on this drive (m/s^2), also on steer-limited steps
 
   def test_p6_d_zero_while_pressed(self):
-    # D = 0 while steeringPressed (not simulated; it would resist the driver's hand); the filter keeps running, so D is the same as
-    # without the press on every other step
+    # D fades to 0 while steeringPressed (not simulated; it would resist the driver's hand): since 22 Dec 2026 continuously (cooperative
+    # steering's g_prs, two stages of COOP_PRESSED_TAU_FALL, back with COOP_TAU_RISE after the press) instead of one step to 0; the
+    # filter keeps running, so D is the full one x g_prs in [0, 1] on every step and the same as without the press before it and once
+    # g_prs is back (the test's steps carry no steering torque: P / I and the other factors stay 1)
     def pressed(k):
       return 400 <= k < 520
     c, VM = _make_v0(HYUNDAI.HYUNDAI_INSTER, on=INSTER_KEYS, ctrl=1)
@@ -1442,10 +1444,15 @@ class TestInsterLateralController(OpenpilotTestCase):
     steps = _p6_drive(c, VM, 900, pressed=pressed)
     rates = _lp2_rates([_theta_meas(VM, CS.vEgo, CS.steeringAngleDeg, vp.angleOffsetDeg, vp.roll) for CS, vp, *_ in steps])
     for k, ((CS, _, _, _, _, d, _, _), rate) in enumerate(zip(steps, rates, strict=True)):
-      if pressed(k):
-        assert d == 0.0, k
+      full = angle_pi_gain(CAR_PID_KD, CS.vEgo) * -rate
+      if k < 400:
+        assert abs(d - full) <= 1e-12 * max(1.0, abs(d)), k
+      elif k >= 800:                                                   # g_prs back to 1 within 1e-6 2.8 s after the press
+        assert abs(d - full) <= 1e-6 * max(1e-3, abs(full)), k
       else:
-        assert abs(d - angle_pi_gain(CAR_PID_KD, CS.vEgo) * -rate) <= 1e-12 * max(1.0, abs(d)), k
+        assert abs(d) <= abs(full) * (1.0 + 1e-12) + 1e-15 and d * full >= 0.0, k
+        if 420 <= k < 520:
+          assert abs(d) <= 1e-3 * max(abs(full), 1e-9) + 1e-12, k     # faded out within 0.2 s of the press
     assert max(abs(angle_pi_gain(CAR_PID_KD, CS.vEgo) * rate) for (CS, *_), rate in list(zip(steps, rates, strict=True))[400:520]) > 0.1
 
   def test_p6_filter_restart_after_inactive(self):
@@ -2541,3 +2548,322 @@ class TestInsterMPCRampAware(OpenpilotTestCase):
     assert np.all(np.abs(np.diff(d)) <= MPC_JERK_MAX * DT_CTRL + 1e-12)                 # the shift's jerk limit still holds
     assert all(math.isfinite(x) for o in out for x in o)
     assert max(abs(o[2]) for o in out) > 0.0                                              # it acts
+
+
+COOP_V1_P_BAND = (30.0, 120.0)   # V1's P band (results/2026-12-22_cooperative_steering): its mechanism stays tested with it patched in
+
+
+def _cs_tq(v, angle=0.0, torque=0.0, pressed=None):
+  """carState with the driver's torque (raw, + left); steeringPressed as the Hyundai sets it (> 150 raw) unless given"""
+  CS = _cs(v, angle=angle, pressed=bool(abs(torque) > 150.0) if pressed is None else bool(pressed))
+  CS.steeringTorque = float(torque)
+  return CS
+
+
+class TestInsterDriverCooperation(OpenpilotTestCase):
+  """cooperative steering with the driver's torque (owner 22 Dec 2026 01:14): no wind-up and no push-back while the driver holds against
+  the controller below the override threshold, a fast smooth fade at a full override, a smooth return after the let-go"""
+
+  def _make(self):
+    c, VM = _make_v0(HYUNDAI.HYUNDAI_INSTER, on=INSTER_KEYS + (MPC_KEY, MPC_RAMP_KEY), ctrl=1)   # the car's configuration
+    assert c.inster_mpc is not None and c.inster_angle_pi_d
+    return c, VM
+
+  def _run(self, c, VM, torques, v=15.0, angle=3.0, pressed=None):
+    out = []
+    for tq in torques:
+      # the MPC's solve budget reads the wall clock: frozen, so two runs compare step for step (every solve within budget)
+      with mock.patch.object(latcontrol_torque_v0.time, "monotonic", lambda: 0.0):
+        req, _, lac = c.update(True, _cs_tq(v, angle=angle, torque=tq, pressed=pressed), VM, _vp(), False, 0.0, None, False, 0.2)
+      assert math.isfinite(req) and abs(req) <= CAP + 1e-12
+      out.append((req * STEER_MAX_RAW, float(c.pid.i), float(c.pid.p), float(c.pid.d), c.inster_coop.p_scale, c.inster_coop.g_out,
+                  c.inster_coop.g_prs))
+    return np.array(out)
+
+  def test_constants(self):
+    L = inster_lateral
+    # V2 (owner 22 Dec 2026 09:00): P's band off (beyond any measurable torque); the integrator's band and the full override as built
+    assert L.COOP_TORQUE == (1e9, 2e9) and L.COOP_I_TORQUE == (20.0, 60.0) and L.COOP_FULL_TORQUE == (150.0, 250.0)
+    # V1's P band (the tests of P's mechanism below patch it in) is Keep Right's B3c band (DRIVER_YIELD_TORQUE, the same raw
+    # steeringTorque measure and sign)
+    from openpilot.sunnypilot.modeld_v2.blendful_right import DRIVER_YIELD_TORQUE
+    assert COOP_V1_P_BAND == DRIVER_YIELD_TORQUE
+    assert COOP_V1_P_BAND[1] < 150.0 <= L.COOP_FULL_TORQUE[0]     # V1: g is 0 before steeringPressed (150 raw), g_out starts there
+
+  def test_v2_p_full_strength(self):
+    # V2: P's factor is exactly 1 for every torque the signal can carry (+-1024 raw; tested to 1e6, the code holds below 1e9), against
+    # P or not, below or above steeringPressed, and through NaN
+    f = inster_lateral.InsterDriverCooperation(DT_CTRL)
+    rng = random.Random(44)
+    for k in range(3000):
+      tq = rng.choice((0.0, 30.0, 130.0, -130.0, 300.0, -1e6, 1e6, float('nan'))) if k % 50 == 0 else rng.uniform(-400.0, 400.0)
+      f.update(tq, abs(tq) > 150.0, rng.uniform(-3.0, 3.0), rng.uniform(-0.05, 0.05), rng.uniform(-3.0, 3.0))
+      assert f.g == 1.0 and f.p_scale == 1.0, (k, tq, f.g, f.p_scale)
+    # in the controller: P is the OFF controller's P bit for bit while the driver holds 130 raw against it (only I is held)
+    res = {}
+    for coop in (True, False):
+      c, VM = self._make()
+      if not coop:
+        c.inster_coop = _OffCoop()
+      res[coop] = self._run(c, VM, [0.0] * 100 + [130.0] * 400)
+    a, b = res[True], res[False]
+    assert np.all(a[:, 4] == 1.0)
+    assert np.array_equal(a[:, 2], b[:, 2])                            # P identical
+    assert abs(a[-1, 1] - a[150, 1]) < 1e-3                            # I held ...
+    assert abs(b[-1, 1] - b[100, 1]) > 0.3                             # ... where the OFF controller winds on
+
+  def test_v2_capnp_reader_messages(self):
+    # car-message test (TPM 22 Dec 2026): carState as controlsd's SubMaster gives it (a capnp reader decoded from the bytes of a cereal
+    # Event), through a hold, a full override and a let-go: the same request, I, P, D and factors as with the builder carState, bit for
+    # bit, all finite; and the cooperation acts (the integrator held, the request faded at the override)
+    def reader_cs(v, angle, torque):
+      msg = messaging.new_message('carState')
+      msg.carState.vEgo = v
+      msg.carState.steeringAngleDeg = angle
+      msg.carState.steeringRateDeg = 0.0
+      msg.carState.steeringPressed = bool(abs(torque) > 150.0)
+      msg.carState.steeringTorque = float(torque)
+      return messaging.log_from_bytes(msg.to_bytes()).carState
+
+    tq = [0.0] * 100 + [130.0] * 200 + [300.0] * 150 + [0.0] * 200
+    runs = []
+    for use_reader in (False, True):
+      c, VM = self._make()
+      out = []
+      for t in tq:
+        cs = reader_cs(15.0, 3.0, t) if use_reader else _cs_tq(15.0, angle=3.0, torque=t)
+        with mock.patch.object(latcontrol_torque_v0.time, "monotonic", lambda: 0.0):
+          req, _, lac = c.update(True, cs, VM, _vp(), False, 0.0, None, False, 0.2)
+        out.append((req, float(c.pid.i), float(c.pid.p), float(c.pid.d), c.inster_coop.p_scale, c.inster_coop.i_scale,
+                    c.inster_coop.g_prs, c.inster_coop.g_out, lac.output, lac.i))
+      runs.append(np.array(out))
+    a, b = runs
+    assert np.all(np.isfinite(b)) and np.array_equal(a, b)
+    assert abs(b[299, 1] - b[150, 1]) < 1e-3 and b[299, 5] < 1e-3      # held while 130 raw against it
+    assert b[449, 7] < 0.05 and abs(b[449, 0]) < 0.05 * abs(b[99, 0])  # faded at the full override
+    assert b[-1, 7] > 0.99 and np.all(b[:, 4] == 1.0)                  # back after the let-go; P whole (V2)
+
+  def test_unit(self):
+    with mock.patch.object(inster_lateral, "COOP_TORQUE", COOP_V1_P_BAND):   # V1: P's band on (the mechanism as reviewed)
+      self._unit()
+
+  def _unit(self):
+    f = inster_lateral.InsterDriverCooperation(DT_CTRL)
+    for _ in range(300):
+      f.update(0.0, False, 0.5, 0.01, 1.0)
+    assert f.g == 1.0 and f.i_scale == 1.0 and f.g_out == 1.0 and f.g_prs == 1.0   # no torque: exactly 1 (bit-identical controller)
+    for _ in range(300):
+      f.update(500.0, False, -0.5, -0.01, -1.0)                       # + left torque with a left P / update / request: not against
+    assert f.g == 1.0 and f.i_scale == 1.0 and f.g_out == 1.0
+    f.reset()
+    g, go = [], []
+    for k in range(400):
+      f.update(130.0 if k < 200 else 0.0, False, 2.0, 0.01, 1.0)     # against P and the update, below the override threshold, let go
+      g.append(f.g)
+      go.append(f.g_out)
+    g, go = np.array(g), np.array(go)
+    assert g[199] < 1e-3 and f.g_i > 0.999 and np.all(go == 1.0)      # P yields, the request does not fade
+    assert g[-1] > 0.999
+    # C1: no step in the factor's value, its rate continuous (second difference small against the first)
+    assert np.max(np.abs(np.diff(g))) < 0.1 and np.max(np.abs(np.diff(g, 2))) < 0.02
+    f.reset()
+    vals = []
+    for k in range(300):
+      f.update(300.0 if k < 100 else 0.0, k < 100, 1.0, 0.01, 1.0)   # full override, then let go
+      vals.append((f.g, f.g_out, f.g_prs))
+    vals = np.array(vals)
+    assert vals[0, 1] == 0.0 and vals[0, 2] == 0.0                     # starts at the first step's own value (after a reset)
+    assert vals[-1, 1] > 0.99 and vals[-1, 2] > 0.999
+    f.update(float('nan'), False, float('nan'), float('nan'), float('inf'))
+    assert all(math.isfinite(x) for x in (f.g, f.i_scale, f.g_out, f.g_prs, f.tq))
+    # the integrator's factor: only for updates against the driver; P that helps him is never reduced
+    f.reset()
+    for _ in range(300):
+      f.update(130.0, False, -0.5, -0.01, -1.0)                       # P / update / request all with him (left)
+    assert f.g == 1.0 and f.p_scale == 1.0 and f.i_scale == 1.0 and f.g_i < 1e-3
+    for _ in range(300):
+      f.update(130.0, False, -0.5, 0.01, -1.0)                        # the update against him: held
+    assert f.i_scale < 1e-3 and f.g == 1.0
+    # P against him, then the wheel crosses the plan and P helps him: not reduced from that step on, although g is still low
+    f.reset()
+    for _ in range(200):
+      f.update(130.0, False, 0.5, 0.01, 1.0)
+    assert f.p_scale < 0.01
+    f.update(130.0, False, -0.5, -0.01, 1.0)
+    assert f.g < 0.05 and f.p_scale > 1.0 - 1e-9
+
+  def test_hold_against_keeps_the_integrator(self):
+    # wheel held 3 deg left of a straight plan at 54 km/h: without torque I winds toward the right; with the driver's 130 raw (below
+    # steeringPressed) against it the integrator holds (no wind-up, no drop); V1 also: P / D do not push back; V2 (as shipped): P stays
+    for variant in ("V2", "V1"):
+      band = COOP_V1_P_BAND if variant == "V1" else inster_lateral.COOP_TORQUE
+      with mock.patch.object(inster_lateral, "COOP_TORQUE", band):
+        res = {}
+        for coop in (True, False):
+          c, VM = self._make()
+          if not coop:
+            c.inster_coop = _NoCoop()
+          a = self._run(c, VM, [0.0] * 100 + [130.0] * 400)
+          res[coop] = a
+      a, b = res[True], res[False]
+      assert np.allclose(a[:100], b[:100], rtol=0, atol=0)               # no torque: identical
+      i0 = a[100, 1]
+      # held (I in m/s^2): it moves only while the factor falls (~0.2 s after this torque step), then not at all; without the
+      # cooperation it winds on against the hand for the whole hold
+      assert abs(a[-1, 1] - a[150, 1]) < 1e-3, variant
+      assert abs(a[-1, 1] - i0) < 0.2 * abs(b[-1, 1] - i0) and abs(b[-1, 1] - i0) > 0.3, variant
+      if variant == "V1":
+        assert abs(a[-1, 2]) < 0.01 and abs(a[-1, 3]) < 1e-3            # P (< 1.4 raw) and D: no push-back once settled
+      else:
+        assert np.array_equal(a[:, 2], b[:, 2]) and abs(a[-1, 2]) > 0.05   # P at full strength: it keeps centring
+      assert abs(a[-1, 0]) < abs(b[-1, 0]), variant                      # the request stays below the fighting controller's
+      # no step: the request moves smoothly while the factor falls (per-step change and its change bounded)
+      d = np.diff(a[95:200, 0])
+      assert np.max(np.abs(d)) < 15.0 and np.max(np.abs(np.diff(d))) < 5.0, variant
+
+  def test_partial_torque_shares(self):
+    with mock.patch.object(inster_lateral, "COOP_TORQUE", COOP_V1_P_BAND):   # V1
+      c, VM = self._make()
+      a = self._run(c, VM, [0.0] * 100 + [75.0] * 300)
+    assert 0.3 < a[-1, 4] < 0.7                                         # halfway between 30 and 120 raw: about half the P / D authority
+    assert c.inster_coop.i_scale < 1e-3                                 # the integrator is held already (its band ends at 60 raw)
+    c, VM = self._make()                                                # V2: P whole, the integrator held
+    a = self._run(c, VM, [0.0] * 100 + [75.0] * 300)
+    assert np.all(a[:, 4] == 1.0) and c.inster_coop.i_scale < 1e-3
+
+  def test_full_override_fades_fast_and_returns_smooth(self):
+    c, VM = self._make()
+    tq = [0.0] * 200 + [100.0 + 2.0 * k for k in range(100)] + [300.0] * 100 + [300.0 - 6.0 * k for k in range(50)] + [0.0] * 300
+    a = self._run(c, VM, tq)
+    req = a[:, 0]
+    assert abs(req[199]) > 20.0                                          # the controller pushes against the wheel held left
+    assert np.sign(req[199]) != np.sign(tq[250])                       # ... so the driver's + left torque is against it
+    assert abs(req[399]) < 0.05 * abs(req[199])                         # full override: faded out within the second at 300 raw
+    assert a[-1, 5] > 0.99 and a[-1, 4] > 0.99                          # back after the let-go
+    # C1 of the request through fade and return: per-step change and its change bounded (the car's ramp passes 3 / 6 raw per step)
+    d = np.diff(req[190:])
+    assert np.max(np.abs(d)) < 15.0 and np.max(np.abs(np.diff(d))) < 5.0
+
+  def test_turning_with_the_controller_does_not_fade(self):
+    c, VM = self._make()
+    a = self._run(c, VM, [0.0] * 200)
+    s = np.sign(a[-1, 0])
+    b = self._run(c, VM, [s * 300.0] * 200)                            # pressed, in the request's own direction
+    assert np.all(b[:, 5] == 1.0)
+
+  def test_pressed_d_fades_continuously(self):
+    c, VM = self._make()
+    rates = []
+    for k in range(200):
+      ang = 3.0 + 0.2 * k                                                # wheel turning left at 20 deg/s
+      c.update(True, _cs_tq(15.0, angle=ang, torque=0.0, pressed=k >= 100), VM, _vp(), False, 0.0, None, False, 0.2)
+      rates.append(float(c.pid.d))
+    d = np.array(rates)
+    assert abs(d[99]) > 1e-3 and abs(d[110]) < 0.05 * abs(d[99]) and abs(d[-1]) < 1e-6
+    assert np.max(np.abs(np.diff(d[95:120]))) < 0.6 * abs(d[99])        # no single-step drop to 0 any more
+
+  def _never_further(self, keys, sign, amp, period, scripted, tq_max=140.0, n_steps=1500):
+    on, VM = _make_v0(HYUNDAI.HYUNDAI_INSTER, on=keys, ctrl=1)
+    off, _ = _make_v0(HYUNDAI.HYUNDAI_INSTER, on=keys, ctrl=1)
+    off.inster_coop = _OffCoop()
+    if scripted:
+      on.inster_limit_observer = _ScriptedLimit()
+      off.inster_limit_observer = _ScriptedLimit()
+    worst, n = 0.0, 0
+    for k in range(n_steps):
+      ang = amp * math.sin(2 * math.pi * k / period) - 0.25 * amp * sign
+      tq = sign * (0.0 if k < 200 else tq_max * (0.5 + 0.5 * math.sin(2 * math.pi * k / 330)))
+      cs = _cs_tq(15.0, angle=ang, torque=tq)
+      kd = 0.002 * math.sin(2 * math.pi * k / 700)
+      with mock.patch.object(latcontrol_torque_v0.time, "monotonic", lambda: 0.0):
+        r_on, _, _ = on.update(True, cs, VM, _vp(), False, kd, None, False, 0.2)
+        r_off, _, _ = off.update(True, cs, VM, _vp(), False, kd, None, False, 0.2)
+      if max(abs(on.pid.control), abs(off.pid.control)) < on.pid.pos_limit - 0.05:
+        worst = min(worst, (r_on - r_off) * STEER_MAX_RAW * sign)
+        n += 1
+    return worst, n
+
+  def test_never_further_fast_sweeps_and_car_config(self):
+    for band in (inster_lateral.COOP_TORQUE, COOP_V1_P_BAND):          # V2 as shipped, and V1 (P's direction gate) stays covered
+      with mock.patch.object(inster_lateral, "COOP_TORQUE", band):
+        self._fast_sweeps()
+
+  def test_never_further_from_the_driver(self):
+    for band in (inster_lateral.COOP_TORQUE, COOP_V1_P_BAND):          # V2 as shipped, and V1
+      with mock.patch.object(inster_lateral, "COOP_TORQUE", band):
+        self._never_further_slow()
+
+  def _fast_sweeps(self):
+    # review round 2: faster and larger wheel sweeps (P turns to the driver's side quickly), the reduced set-up as below (bound 2 raw:
+    # the direction gates are smooth over a few raw / 0.02 deg around their zero crossings; seen -1.1 raw; the car's ramp step is 3 raw)
+    # and the full car configuration (stiction term, car-side ramp-freeze observer, torque up to 140 raw; their own histories make the
+    # two requests differ by a few raw either way: stated bound 10 raw)
+    reduced = ("InsterSpeedFeedforward", ANGLE_PI_KEY, MPC_KEY, MPC_RAMP_KEY)
+    for sign in (1.0, -1.0):
+      for amp, period in ((4.0, 160), (6.0, 200), (3.0, 150)):
+        worst, n = self._never_further(reduced, sign, amp, period, scripted=True)
+        assert worst > -2.0 and n > 300, ("reduced", sign, amp, period, worst, n)   # the gates' smooth zero crossings: < 1 ramp step
+        worst, n = self._never_further(INSTER_KEYS + (MPC_KEY, MPC_RAMP_KEY), sign, amp, period, scripted=False)
+        assert worst > -10.0 and n > 300, ("car", sign, amp, period, worst, n)
+
+  def _never_further_slow(self):
+    # review round 1 (M1): with the driver's hand on one side (its torque varying, never changing sign) and the wheel moving across the
+    # plan on both sides, the request with the cooperation is never further from the driver's side than the controller before (OFF:
+    # the same class with factors 1 and D = 0 while pressed), step for step on the same inputs (open loop). Without three things that
+    # make the two requests differ in either direction through their own history, not through the cooperation's rule: the stiction
+    # term (reads the controller's own last output), the car-side ramp freeze of the integrator (the observer sees each controller's own
+    # request) and D's continuous return after steeringPressed (torque kept below 150 raw). With them the residual was up to -8.5 raw
+    # in this scenario (results/2026-12-22_cooperative_steering, RESULT.md).
+    for sign in (1.0, -1.0):
+      on, VM = _make_v0(HYUNDAI.HYUNDAI_INSTER, on=("InsterSpeedFeedforward", ANGLE_PI_KEY, MPC_KEY, MPC_RAMP_KEY), ctrl=1)
+      off, _ = _make_v0(HYUNDAI.HYUNDAI_INSTER, on=("InsterSpeedFeedforward", ANGLE_PI_KEY, MPC_KEY, MPC_RAMP_KEY), ctrl=1)
+      off.inster_coop = _OffCoop()
+      on.inster_limit_observer = _ScriptedLimit()
+      off.inster_limit_observer = _ScriptedLimit()
+      worst, n = 0.0, 0
+      for k in range(1500):
+        ang = 2.0 * math.sin(2 * math.pi * k / 500) - 0.5 * sign      # off the output clip (its anti-windup release shifts by a step)
+        tq = sign * (0.0 if k < 200 else 140.0 * (0.5 + 0.5 * math.sin(2 * math.pi * k / 330)))
+        cs = _cs_tq(15.0, angle=ang, torque=tq)
+        with mock.patch.object(latcontrol_torque_v0.time, "monotonic", lambda: 0.0):
+          r_on, _, _ = on.update(True, cs, VM, _vp(), False, 0.002 * math.sin(2 * math.pi * k / 700), None, False, 0.2)
+          r_off, _, _ = off.update(True, cs, VM, _vp(), False, 0.002 * math.sin(2 * math.pi * k / 700), None, False, 0.2)
+        if max(abs(on.pid.control), abs(off.pid.control)) < on.pid.pos_limit - 0.05:   # off the clip: its anti-windup release can
+          worst = min(worst, (r_on - r_off) * STEER_MAX_RAW * sign)                       # shift by a step between the two
+          n += 1
+      assert worst > -1.0 and n > 800, (sign, worst, n)              # raw: below the car's rounding (seen: -0.04 / -0.27)
+
+  def test_reset_after_inactive_and_nan_torque(self):
+    c, VM = self._make()
+    self._run(c, VM, [130.0] * 300)
+    assert c.inster_coop.g_i < 0.05 and c.inster_coop.g == 1.0          # V2: the integrator's factor is down, P's stays 1
+    c.update(False, _cs_tq(15.0, angle=3.0, torque=130.0), VM, _vp(), False, 0.0, None, False, 0.2)
+    assert c.pid.coop == c.pid.coop_i == c.pid.coop_d == 1.0 and c.inster_coop.g_i == 1.0 and c.inster_coop.tq is None
+    fresh, _ = self._make()
+    a = self._run(c, VM, [0.0] * 50)
+    b = self._run(fresh, VM, [0.0] * 50)
+    assert np.all(a[:, 4:] == 1.0) and np.all(b[:, 4:] == 1.0)       # every factor back at exactly 1 with zero torque
+    a = self._run(c, VM, [float('nan')] * 50)                           # a non-finite torque counts as 0: finite request, factors 1
+    assert np.all(np.isfinite(a)) and np.all(a[:, 4:] == 1.0)
+
+
+class _OffCoop:
+  """cooperative steering off: factors 1 and D = 0 while steeringPressed in one step, the controller of c5b9f9469f (push 13)"""
+  g = g_i = i_scale = p_scale = g_out = g_prs = 1.0
+
+  def update(self, steering_torque, steering_pressed, *a):
+    self.g_prs = 0.0 if steering_pressed else 1.0
+
+  def reset(self):
+    self.g_prs = 1.0
+
+
+class _NoCoop:
+  """cooperative steering off (factors always 1): the controller as before"""
+  g = g_i = i_scale = p_scale = g_out = g_prs = 1.0
+
+  def update(self, *a):
+    pass
+
+  def reset(self):
+    pass

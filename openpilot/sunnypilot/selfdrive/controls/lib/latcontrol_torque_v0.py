@@ -19,8 +19,8 @@ from openpilot.sunnypilot.selfdrive.controls.lib.inster_lateral import ANGLE_PI_
                                                                        InsterMPC, ff_table_slope_raw, ANGLE_PI_MPC_D_TAU, \
                                                                        ANGLE_PI_MPC_KD, ANGLE_PI_MPC_KI, ANGLE_PI_MPC_KP, \
                                                                        InsterStictionFriction, InsterWheelRateFilter, STEER_MAX_RAW, \
-                                                                       angle_error, angle_lateral_controller, angle_pi_log_version, \
-                                                                       freeze_angle_integrator, \
+                                                                       angle_error, angle_lateral_controller, angle_pi_gain, angle_pi_log_version, \
+                                                                       freeze_angle_integrator, InsterDriverCooperation, \
                                                                        ff_lat_accel_equivalent, is_inster, soft_p_sigma
 from openpilot.sunnypilot.selfdrive.controls.lib.latcontrol_torque_ext import LatControlTorqueExt
 
@@ -178,6 +178,11 @@ class LatControlTorque(LatControl):
       self.extension._pid = self.pid
       # integrator freeze from the car-side limiter re-run on this controller's own requests (same frame, by direction)
       self.inster_limit_observer = InsterSteerLimitObserver.for_car(CP)
+      # cooperative steering with the driver's torque (inster_lateral.py, since 22 Dec 2026): the integrator's updates against him, D at
+      # steeringPressed and, at a full override, the whole request give way continuously to the driver's torque against them (V2: P is
+      # not faded, COOP_TORQUE)
+      self.inster_coop = InsterDriverCooperation(self.dt)
+      self.inster_coop_last_control = 0.0
 
   def update_torque_parameters(self, latAccelFactor, latAccelOffset, friction):
     self.torque_params.latAccelFactor = INSTER_FIXED_FACTOR if self.inster_fixed_factor else latAccelFactor
@@ -220,6 +225,9 @@ class LatControlTorque(LatControl):
         # inactive: F's integrator restarts from 0 (it may have been wound at low speed); v0 keeps its own
         self.pid.reset()
         self.inster_limit_observer.reset()   # the car applies 0 while lateral control is inactive
+        self.inster_coop.reset()             # cooperative steering: the factors start at the first active step's own values
+        self.inster_coop_last_control = 0.0
+        self.pid.coop = self.pid.coop_i = self.pid.coop_d = 1.0
         if self.inster_angle_pi_d:
           self.inster_wheel_rate.reset()   # PID: the D filter restarts settled on the next active step
         if self.inster_mpc is not None:
@@ -278,10 +286,18 @@ class LatControlTorque(LatControl):
         angle_pi_rate = -measurement_rate   # unused (kd 0) with the PI
         if self.inster_angle_pi_d:
           # PID: D on the measured wheel angle (rad, + right, the quantity e is built from): -d/dt LP2(theta_meas), every active step;
-          # 0 while the driver steers (the filter keeps running)
+          # faded out while the driver steers (cooperative steering's g_prs below, the continuous form of the earlier "0 while
+          # steeringPressed"; the filter keeps running)
           wheel_rate = self.inster_wheel_rate.update(VM.get_steer_from_curvature(1.0, CS.vEgo, 0.0) * measured_curvature)
-          angle_pi_rate = 0.0 if CS.steeringPressed else -wheel_rate
+          angle_pi_rate = -wheel_rate
         angle_e = angle_error(VM, CS.vEgo, inster_kappa_ref, measured_curvature)   # = desired curvature unless the MPC is on
+        # cooperative steering: P x p_scale (driver's torque against P; 1.0 in V2, COOP_TORQUE), the integrator's updates against him
+        # x i_scale, D x g_prs (steeringPressed)
+        self.inster_coop.update(CS.steeringTorque, CS.steeringPressed, angle_pi_gain(self.pid.kp_coeffs, CS.vEgo) * angle_e, angle_e,
+                                self.inster_coop_last_control)
+        self.pid.coop = self.inster_coop.p_scale
+        self.pid.coop_i = self.inster_coop.i_scale
+        self.pid.coop_d = self.inster_coop.g_prs
         if self.inster_soft_p:
           # option 5: P x sigma(raw e, plan curvature now / lat_delay ago); I and D unchanged
           self.pid.p_sigma = soft_p_sigma(angle_e, CS.vEgo, VM.get_steer_from_curvature(1.0, CS.vEgo, 0.0), desired_curvature,
@@ -292,6 +308,10 @@ class LatControlTorque(LatControl):
                                           speed=CS.vEgo,
                                           freeze_integrator=freeze_angle_integrator(CS.steeringPressed,
                                                                                     self.inster_limit_observer.direction, angle_e))
+        # full override (driver's torque against the request): the whole request x g_out; the PID's own output stays unfaded for the
+        # override measure
+        self.inster_coop_last_control = float(self.pid.control)
+        output_lataccel = output_lataccel * self.inster_coop.g_out
       else:
         freeze_integrator = steer_limited_by_safety or CS.steeringPressed or CS.vEgo < 5
         output_lataccel = self.pid.update(pid_log.error,
