@@ -60,9 +60,8 @@ class LaneChangeSettingsLayout(Widget):
       param="RoadEdgeLaneChangeEnabled",
       title=lambda: tr("Block Lane Change: Road Edge Detection"),
       description=lambda: tr("Blocks the lane change if the model sees a road edge on your signaled side. After the edge clears, " +
-                             "an auto lane change waits 2 s up to 80 km/h; from 100 km/h it waits the set time (at most 2 s), " +
-                             "or 0.1 s once the blinker has been on for 1.5 s, but never sooner than the set time after the " +
-                             "blinker. Before a motorway exit on that side (built-in map " +
+                             "an auto lane change waits 2 s up to 80 km/h, less and less above it, and 0.05 s from 100 km/h, " +
+                             "but never sooner than the set time after the blinker. Before a motorway exit on that side (built-in map " +
                              "of Switzerland and Austria), and after it while the blinker stays on (up to 400 m past " +
                              "the exit), the road edge alert shows without sound."),
     )

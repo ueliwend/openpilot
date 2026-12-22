@@ -6,8 +6,6 @@ See the LICENSE.md file in the root directory for more details.
 """
 from openpilot.cereal import log
 
-import numpy as np
-
 from openpilot.common.constants import CV
 from openpilot.common.params import Params
 from openpilot.common.realtime import DT_MDL
@@ -37,23 +35,25 @@ AUTO_LANE_CHANGE_TIMER = {
 
 ONE_SECOND_DELAY = -1
 EDGE_DELAY = -2
-# Road-edge block (Inster, option A of results/2026-12-17_lateral_a_exit_lane_change): while the block is set, upstream holds the wait
-# timer at the set time + EDGE_DELAY (nudgeless: EDGE_DELAY), i.e. the change may start 2 s after the block clears whatever the set
-# time. Option A holds it at no less than EDGE_RESTART instead, so after the clear the wait is the set time, never more than upstream's
-# 2 s: 0.5 s mode 0.5 s, 1 s mode 1 s, 2 s and 3 s modes 2 s (as upstream), nudgeless 0.05 s.
-EDGE_RESTART = 0.0
-# Option Av: option A only at speed. At and below EDGE_RESTART_BP[0] the wait after the clear is upstream's (2 s), at and above
-# EDGE_RESTART_BP[1] it is option A's (the set time, at most 2 s), linear in between. 80 km/h is the Swiss limit outside towns, so
-# country-road junctions driven at up to 80 km/h keep upstream's wait; it does not tell a motorway from a faster country road
-# (e.g. 100 km/h in Austria).
+# Road-edge block (Inster): while the block is set, upstream holds the wait timer at the set time + EDGE_DELAY (nudgeless:
+# EDGE_DELAY), i.e. the change may start 2 s after the block clears whatever the set time. Option A (results/2026-12-17_lateral_a_
+# exit_lane_change) shortened that wait at speed; the waits now in force are below.
+# Option Av: a short wait only at speed. At and below EDGE_RESTART_BP[0] the wait after the clear is upstream's (2 s), at and above
+# EDGE_RESTART_BP[1] it is the fast one, joined by a smootherstep in speed (C2: value, slope and curvature match at both points;
+# speed-curve rule, owner 22 Dec 2026 19:02). 80 km/h is the Swiss limit outside towns, so country-road junctions driven at up to
+# 80 km/h keep upstream's wait; it does not tell a motorway from a faster country road (e.g. 100 km/h in Austria).
 EDGE_RESTART_BP = (80. * CV.KPH_TO_MS, 100. * CV.KPH_TO_MS)
-# Av plus (owner 18 Dec 2026 00:09, results/2026-12-18_exit_lane_change_av_plus): from EDGE_RESTART_BP[1] the wait after the clear
-# also depends on how long the blinker has been on when the block clears (counted from the blinker onset = the start of this
-# pre-lane-change phase, restarting with each blinker): held up to EDGE_HELD_BP[0] -> option A's wait (the set time, at most
-# upstream's), held EDGE_HELD_BP[1] or longer -> EDGE_HELD_WAIT (never more than option A's), linear in between. The speed blend of
-# Av stays on top (upstream's 2 s up to 80 km/h). Without a block nothing changes: the set wait from the blinker.
-EDGE_HELD_BP = (1.0, 1.5)  # s of blinker
-EDGE_HELD_WAIT = 0.1       # s after the clear
+# Fast wait (owner 22 Dec 2026 19:22, results/2026-12-22_exit_lane_change_wait_005; was Av plus 0.1 s / the set wait by blinker time):
+# from EDGE_RESTART_BP[1] the change may start EDGE_CLEAR_WAIT after the block clears, in every timed mode and whatever the blinker
+# time, but never sooner than the set wait counted from the blinker (the earliest start: the timer is capped, never advanced).
+# Without a block nothing changes: the set wait from the blinker.
+EDGE_CLEAR_WAIT = 0.05  # s after the clear
+
+
+def smootherstep(x: float) -> float:
+  """0 -> 1 on [0, 1] with zero slope and curvature at both ends (C2)"""
+  x = min(max(x, 0.0), 1.0)
+  return x * x * x * (x * (6.0 * x - 15.0) + 10.0)
 
 # Blind-spot hold (owner, 21 Nov 2026): a side's blind spot counts as occupied while its lamp (carState.left/rightBlindspot)
 # is on and until BSM_HOLD_TIME after the lamp last went off, counting time before the blinker too. Counted in model frames
@@ -98,8 +98,7 @@ class AutoLaneChangeController:
     self.params = Params()
 
     self.lane_change_wait_timer = 0.0
-    self.wait_timer_free = 0.0     # the wait timer without the road-edge cap of the current block (Av plus)
-    self.blinker_held_time = 0.0   # s since the blinker onset (this pre-lane-change phase; Av plus)
+    self.wait_timer_free = 0.0     # the wait timer without the road-edge cap of the current block
     self.v_ego = 0.0  # set by DesireHelper every frame (m/s)
     self.param_read_counter = 0
     self.lane_change_delay = 0.0
@@ -121,7 +120,6 @@ class AutoLaneChangeController:
        self.DH.lane_change_direction == log.LaneChangeDirection.none:
       self.lane_change_wait_timer = 0.0
       self.wait_timer_free = 0.0
-      self.blinker_held_time = 0.0
       self.prev_brake_pressed = False
       self.prev_lane_change = False
 
@@ -140,7 +138,6 @@ class AutoLaneChangeController:
 
     self.lane_change_wait_timer += DT_MDL
     self.wait_timer_free += DT_MDL
-    self.blinker_held_time += DT_MDL
 
     if self.lane_change_bsm_delay and blindspot_detected and self.lane_change_delay > 0:
       if self.lane_change_delay == AUTO_LANE_CHANGE_TIMER[AutoLaneChangeMode.NUDGELESS]:
@@ -151,8 +148,8 @@ class AutoLaneChangeController:
 
     if edge_detected and self.lane_change_delay > 0:
       # Capped from the timer as it would run without this block (wait_timer_free), not from last frame's capped value: the cap
-      # may rise faster than real time (blinker-held blend, falling speed), and the wait after the clear must be the one set at
-      # the clear. For a constant cap this gives exactly upstream's min(timer, cap) every frame.
+      # may rise faster than real time (falling speed), and the wait after the clear must be the one set at the clear. For a
+      # constant cap this gives exactly upstream's min(timer, cap) every frame.
       self.lane_change_wait_timer = min(self.wait_timer_free, self.edge_hold())
     else:
       self.wait_timer_free = self.lane_change_wait_timer
@@ -165,13 +162,11 @@ class AutoLaneChangeController:
 
   def edge_hold(self) -> float:
     """timer value while the road-edge block is set; the wait after the clear is lane_change_delay minus it.
-    Option Av: upstream's wait up to EDGE_RESTART_BP[0], the fast wait from EDGE_RESTART_BP[1], linear in between.
-    Fast wait (Av plus): option A's (the set time, never longer than upstream's) with the blinker on up to EDGE_HELD_BP[0],
-    EDGE_HELD_WAIT (never longer than option A's) from EDGE_HELD_BP[1], linear in between."""
+    Upstream's wait (2 s) up to EDGE_RESTART_BP[0], EDGE_CLEAR_WAIT from EDGE_RESTART_BP[1], smootherstep in speed in between."""
     upstream = self.edge_upstream_hold()
-    hold_a = max(upstream, EDGE_RESTART)
-    hold_fast = float(np.interp(self.blinker_held_time, EDGE_HELD_BP, (hold_a, max(hold_a, self.lane_change_delay - EDGE_HELD_WAIT))))
-    return float(np.interp(self.v_ego, EDGE_RESTART_BP, (upstream, hold_fast)))
+    fast = self.lane_change_delay - EDGE_CLEAR_WAIT
+    w = smootherstep((self.v_ego - EDGE_RESTART_BP[0]) / (EDGE_RESTART_BP[1] - EDGE_RESTART_BP[0]))
+    return upstream + (fast - upstream) * w
 
   def update_allowed(self) -> bool:
     # Auto lane change allowed if:
