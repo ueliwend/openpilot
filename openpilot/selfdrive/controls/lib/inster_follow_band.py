@@ -24,6 +24,7 @@ Offline only; not validated on the car.
 import math
 
 from openpilot.common.constants import CV
+from openpilot.selfdrive.controls.lib.inster_c2 import smin
 
 FOLLOW_BAND = True   # the one switch: False = off (planner and MPC unchanged)
 
@@ -183,7 +184,7 @@ class FollowBand:
 
   def blend(self, a_mpc: float, a_e2e: float) -> float:
     """the new lead / model term (replaces min(a_mpc, a_e2e) in the candidates)"""
-    a_terms = min(a_mpc, a_e2e)
+    a_terms = smin(a_mpc, a_e2e)   # C2 hand-over between the two (task -40-); exactly the min when they are K_SMIN apart
     a_pull = self.pull()
     delta = a_mpc + a_pull - a_terms
     if delta > 0.0:

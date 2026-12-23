@@ -32,8 +32,9 @@ A_HOLD_MAX = 0.5     # m/s^2: the speed law never asks for more than this at the
 A_HOLD_LOW = 1.0     # m/s^2: ... and at most this from standstill (linear in between: a launch near the point, review S4)
 D_NEAR = 5.0         # m: last metres: no late switch, at least the speed law; floor of the constant-deceleration need
 D_FADE_MIN = 0.5     # m: floor of the distance in the fade need (the fade runs on in the last metres)
-RELEASE_EPS = 0.02   # m/s^2: after the targets end the output glides to this far above the planner's other minimum ...
-RELEASE_DONE = 0.01  # m/s^2: ... and is released once it is this far above it (C2 hand-over: no step in the min())
+RELEASE_EPS = 0.002  # m/s^2: after the targets end the output glides to this far above the planner's other minimum ...
+RELEASE_DONE = 0.001 # m/s^2: ... and is released once it is this far above it (C2 hand-over: no step in the min(); the glide
+                     # meets the other minimum this close to its goal, so with a jerk of at most ~0.05 m/s^3 against it; task -40-)
 SNAP = 2.0           # m/s^4: largest change of the output's jerk (C2; jerk 0 -> 1.0 m/s^3 in 0.5 s)
 SNAP_LATE = 8.0      # m/s^4: the same while the ruling target is late (jerk 0 -> 1.5 m/s^3 in 0.19 s: late braking is not
                      # held back by the smoothing; review round 1, M1)
