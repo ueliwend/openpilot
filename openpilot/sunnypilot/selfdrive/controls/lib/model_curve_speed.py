@@ -7,8 +7,8 @@ slowdown for tighter curves at lower speed"). Two faults of SCC Vision are remov
     then lowered by a_target * 4 s (up to 14 km/h); one lateral acceleration 2.0 m/s^2 for every radius;
   * its braking: the target goes through the cruise term, which never knows the distance to the curve and brakes at most
     0.5 m/s^2 (A_CRUISE_MIN), so tight curves are reached too fast and the braking happens in the curve.
-Here every point of the model's path gives a curve speed sqrt(a_lat(R) R) with a lateral acceleration per radius (LAW_R / LAW_A:
-2.0 m/s^2, more in tight bends where the owner drives more; results/2026-12-20_curves/csv/law.json), and the point that needs the most
+Here every point of the model's path gives a curve speed sqrt(a_lat(R) R) with a lateral acceleration per radius (lat_law: one C2
+law, 2.0 m/s^2, more in tight bends where the owner drives more; results/2026-12-20_curves, results/2026-12-23_curve_law_c2), and the point that needs the most
 braking becomes a target at a known distance for the known-distance braking rule (known_distance_brake.py: S-shaped onset and
 finish, C2 follower, starts at 0.5 m/s^2 need, normal cap 1.2, late 1.5); each model frame's most binding point is the target.
 An optional confirmation (CONFIRM_T > 0; off as shipped): a curve point counts only once every model frame of the last CONFIRM_T has
@@ -22,14 +22,23 @@ from collections import deque
 
 from openpilot.sunnypilot.selfdrive.controls.lib.known_distance_brake import Target, KdSource
 
-# lateral acceleration per curve radius (m -> m/s^2), option O5 / O5c of results/2026-12-20_curves: the
-# higher of the owner's own law (LAW_A_OWN: per radius bin the higher of his 75th percentile over all his own curves and his median
-# on open roads, at least 1.3 from R 150 m) and 2.0 m/s^2 (SCC Vision's / mapd's number). His own law alone slowed medium and
-# gentle curves more (his town curves are held by limits and traffic); in tight bends he drives up to 2.36.
-LAW_R = (22.6, 40.4, 61.4, 90.5, 115.45, 166.8, 227.15, 400.0, 750.0)
-LAW_A_OWN = (2.362, 1.99, 1.84, 1.7, 2.005, 1.388, 1.3, 1.3, 1.3)
-LAW_A = tuple(max(2.0, a) for a in LAW_A_OWN)
+# lateral acceleration per curve radius (m -> m/s^2): one smooth law (owner 22 Dec 2026 19:02: one C2 curve, no plateau or bump;
+# inster-dev results/2026-12-23_curve_law_c2, replacing the 9-point table of option O5 whose v^2 was linear between the points).
+# The owner's own law: his upper quartile over radius, fitted on his own curves (his speed, no lead, no blinker, no junction turn:
+# 457 curves on 62 drives) as LAW_A_LO + (LAW_A_HI - LAW_A_LO) / (1 + (R / LAW_R0)^LAW_P): falling with the radius, C-infinity, the
+# tight end bounded by his 90th percentile ceiling 2.45 (both ends of the fit sit on their bounds). The car keeps 2.0 m/s^2 (SCC
+# Vision's / mapd's number) as the floor, as O5 did (his own law alone slowed medium and gentle curves more: his town curves are held
+# by limits and traffic), joined by a C2 smooth maximum of width LAW_W: exactly 2.0 where his law is more than LAW_W below it (R from
+# 63.7 m), exactly his law where it is more than LAW_W above (R up to 39.8 m). Values: 2.42 at R 5 m, 2.26 at 22.6 m, 2.09 at 40.4 m,
+# 2.0 from 63.7 m (today's table: 2.36, 2.36, 2.0, 2.0).
+LAW_A_HI = 2.45          # m/s^2
+LAW_A_LO = 0.3           # m/s^2 (below the floor: never used on its own)
+LAW_R0 = 153.673         # m
+LAW_P = 1.2125
+LAW_FLOOR = 2.0          # m/s^2
+LAW_W = 0.1              # m/s^2: half-width of the smooth maximum
 A_LAT_MAX = 3.0          # m/s^2: never plan above this (steering request ceiling 3.3 m/s^2 without roll, inster_lateral.py)
+R_STRAIGHT = 1e6         # m: a non-finite radius is taken as straight, a larger one as this (curve_speed passes R 5 m ... 1e5 m)
 K_MIN = 1.0 / 1500.0     # 1/m: straighter than this is no curve
 K_MAX = 1.0 / 5.0        # 1/m: tighter than R 5 m is taken as R 5 m (an implausible model value never asks for a stop)
 X_MIN = 1.0              # m: points nearer than this are not targets
@@ -44,21 +53,28 @@ KEY_AHEAD = ("modelCurve",)
 KEY_HERE = ("modelCurveHere",)
 
 
+def lat_law_own(radius: float) -> float:
+  """the owner's own law (m/s^2) for a curve of this radius (m): falling with the radius, C-infinity"""
+  r = min(radius, R_STRAIGHT) if math.isfinite(radius) and radius > 0.0 else R_STRAIGHT   # (R <= 0 is never passed)
+  return LAW_A_LO + (LAW_A_HI - LAW_A_LO) / (1.0 + (r / LAW_R0) ** LAW_P)
+
+
+def smooth_max(f: float, x: float, w: float) -> float:
+  """C2 (in fact C3) maximum of f and x: f where x <= f - w, x where x >= f + w, between f + w g(s) with s = (x - f) / w and
+  g(s) = 2 F((s + 1) / 2), F(u) = u^6 - 3 u^5 + 2.5 u^4 (g' = smootherstep); never below max(f, x)"""
+  s = (x - f) / w
+  if s <= -1.0:
+    return f
+  if s >= 1.0:
+    return x
+  u = 0.5 * (s + 1.0)
+  return f + w * 2.0 * u ** 4 * (u * u - 3.0 * u + 2.5)
+
+
 def lat_law(radius: float) -> float:
-  """lateral acceleration target (m/s^2) for a curve of this radius (m). Between the table's points the curve speed squared
-  (a R) is linear in the radius, so the curve speed never falls as the radius grows; outside them a is the end value."""
-  if not math.isfinite(radius) or radius >= LAW_R[-1]:
-    a = LAW_A[-1]
-  elif radius <= LAW_R[0]:
-    a = LAW_A[0]
-  elif radius >= LAW_R[-1]:
-    a = LAW_A[-1]
-  else:
-    i = next((j for j in range(1, len(LAW_R)) if radius <= LAW_R[j]), len(LAW_R) - 1)
-    f = (radius - LAW_R[i - 1]) / (LAW_R[i] - LAW_R[i - 1])
-    v2 = LAW_A[i - 1] * LAW_R[i - 1] + f * (LAW_A[i] * LAW_R[i] - LAW_A[i - 1] * LAW_R[i - 1])
-    a = v2 / radius
-  return min(a, A_LAT_MAX)
+  """lateral acceleration target (m/s^2) for a curve of this radius (m): the C2 smooth maximum of the floor and the owner's law.
+  The curve speed sqrt(a R) rises with the radius (test_model_curve_speed.py)."""
+  return min(smooth_max(LAW_FLOOR, lat_law_own(radius), LAW_W), A_LAT_MAX)
 
 
 def curve_speed(kappa: float) -> float:

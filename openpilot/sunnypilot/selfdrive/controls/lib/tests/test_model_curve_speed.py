@@ -29,9 +29,45 @@ def test_law_speed_rises_with_radius_and_is_capped():
     assert v >= last - 1e-9
     assert M.lat_law(r) <= M.A_LAT_MAX
     last = v
-  assert M.lat_law(22.6) == pytest.approx(2.362)
-  assert M.lat_law(1e4) == pytest.approx(2.0)
-  assert all(a >= 2.0 for a in M.LAW_A)
+  assert M.lat_law(22.6) == pytest.approx(2.2579, abs=5e-4)    # results/2026-12-23_curve_law_c2: the owner's upper quartile there
+  assert M.lat_law(40.4) == pytest.approx(2.0948, abs=5e-4)
+  assert M.lat_law(1e4) == 2.0
+
+
+def law_grid(r0=5.0, r1=1500.0, n=60001):
+  return [r0 + (r1 - r0) * i / (n - 1) for i in range(n)]
+
+
+def test_law_is_one_monotone_c2_curve_with_the_floor():
+  """owner 22 Dec 2026: one C2 curve, no plateau or bump. a falls with the radius, never below the floor 2.0 nor above his 90th
+  percentile 2.45; exactly 2.0 from R 70 m (63.7 m); the curve speed rises; no step in the second derivative of a (finite differences on a
+  fine grid: the largest change between neighbouring steps is a small fraction of the largest value)"""
+  rs = law_grid()
+  a = [M.lat_law(r) for r in rs]
+  assert all(x2 <= x1 + 1e-12 for x1, x2 in zip(a, a[1:], strict=False))
+  assert min(a) == 2.0 and max(a) <= 2.45
+  assert all(x == 2.0 for r, x in zip(rs, a, strict=True) if r >= 70.0)
+  v = [math.sqrt(x * r) for r, x in zip(rs, a, strict=True)]
+  assert all(v2 > v1 for v1, v2 in zip(v, v[1:], strict=False))
+  h = rs[1] - rs[0]
+  d2 = [(a[i + 1] - 2 * a[i] + a[i - 1]) / h ** 2 for i in range(1, len(a) - 1)]
+  steps = [abs(y - x) for x, y in zip(d2, d2[1:], strict=False)]
+  assert max(steps) < 1e-2 * max(abs(x) for x in d2)   # 3e-3 measured; the old table's knots: steps of order 1
+
+
+def test_smooth_max_is_c2_and_never_below_either_input():
+  for x in [1.8, 1.9, 1.95, 2.0, 2.05, 2.1, 2.2]:
+    y = M.smooth_max(2.0, x, 0.1)
+    assert y >= max(2.0, x) - 1e-15
+  assert M.smooth_max(2.0, 1.9, 0.1) == 2.0 and M.smooth_max(2.0, 2.1, 0.1) == pytest.approx(2.1, abs=1e-15)
+  # value, slope and curvature match at both ends of the blend
+  e = 1e-6
+  for s_end, slope, val in ((-1.0, 0.0, 2.0), (1.0, 1.0, 2.1)):
+    x = 2.0 + 0.1 * s_end
+    assert M.smooth_max(2.0, x, 0.1) == pytest.approx(val, abs=1e-12)
+    assert (M.smooth_max(2.0, x + e, 0.1) - M.smooth_max(2.0, x - e, 0.1)) / (2 * e) == pytest.approx(slope, abs=1e-6)
+    c = (M.smooth_max(2.0, x + e, 0.1) - 2 * M.smooth_max(2.0, x, 0.1) + M.smooth_max(2.0, x - e, 0.1)) / e ** 2
+    assert abs(c) < 1e-2
 
 
 def test_straight_no_target():
@@ -154,7 +190,9 @@ def test_odd_model_values_no_exception_and_no_stop_request():
   vv[7] = float('nan')
   out = m.update(xs, r, vv, 14.0, DT, 0, 20.0)
   assert all(math.isfinite(t.v) and t.v >= M.curve_speed(M.K_MAX) - 1e-9 for t in out)
-  assert M.lat_law(float('nan')) == pytest.approx(M.LAW_A[-1])   # no StopIteration, a finite value
+  assert M.lat_law(float('nan')) == M.LAW_FLOOR   # a finite value: taken as straight
+  assert M.lat_law(float('inf')) == M.LAW_FLOOR
+  assert M.lat_law(1e300) == M.LAW_FLOOR           # no OverflowError in the power
   assert M.curve_speed(float('inf')) == pytest.approx(M.curve_speed(M.K_MAX))
 
 
