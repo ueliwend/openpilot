@@ -41,7 +41,8 @@ from openpilot.selfdrive.modeld.modeld import ChestnutGpuState
 from openpilot.sunnypilot.modeld_v2.fill_model_msg import fill_model_msg, fill_pose_msg, PublishState, get_curvature_from_output
 from openpilot.sunnypilot.modeld_v2.parse_model_outputs import Parser
 from openpilot.sunnypilot.modeld_v2.blendful import Blendful
-from openpilot.sunnypilot.modeld_v2.blendful_right import (MODE_OFF, BlendfulCorrection, RightInputs, fill_log, mode_from_params)
+from openpilot.sunnypilot.modeld_v2.blendful_right import (MODE_OFF, BlendfulCorrection, RightInputs, fill_log, map_marked_hint,
+                                                           mode_from_params)
 from openpilot.sunnypilot.modeld_v2.radar_clearance import RadarFrame, read_radar_tracks_ok
 from openpilot.sunnypilot.modeld_v2.plan_correction import shift_plan
 from openpilot.sunnypilot.modeld_v2.constants import ModelConstants, Plan
@@ -361,7 +362,8 @@ def main(demo=False):
   pub_socks = ["modelV2", "drivingModelData", "cameraOdometry", "modelDataV2SP", "blendfulInster"] + (["chestnutGpuState"] if CHESTNUT else [])
   pm = PubMaster(pub_socks)
   sm = SubMaster(["deviceState", "carState", "narrowRoadCameraState", "extrinsicsCalibration", "driverMonitoringState",
-                  "carControl", "controlsState", "lateralDelay", "radarTracks"])  # radarTracks: A8 right-side clearance check (B6a)
+                  "carControl", "controlsState", "lateralDelay", "radarTracks",  # radarTracks: A8 right-side clearance check (B6a)
+                  "liveMapDataSP"])  # Keep Right off on marked roads: the map hint (speed limit, motorway exit ahead)
 
   publish_state = PublishState()
   chestnut_state = ChestnutGpuState(pm, model.chestnut) if CHESTNUT else None
@@ -402,6 +404,7 @@ def main(demo=False):
   blendful_enabled = False
   blendful_kind = 0
   blendful_gaps = (0.5, 1.0)
+  kr_road_gate = True  # KeepRightMarkedRoadsOff
   blendful_last_eof = 0  # timestamp_eof of the previous model frame: the true frame interval for the A8 filters and target
   radar_tracks_ok = read_radar_tracks_ok(params)  # the car's radar configuration publishes side tracks (A8 B6a health, review R3-B1)
 
@@ -450,6 +453,7 @@ def main(demo=False):
       blendful_enabled = params.get_bool("Blendful")
       blendful_kind = int(params.get("BlendfulMode", return_default=True))
       blendful_gaps = (float(params.get("BlendfulRightGapLow", return_default=True)), float(params.get("BlendfulRightGapHigh", return_default=True)))
+      kr_road_gate = params.get_bool("KeepRightMarkedRoadsOff")
       radar_tracks_ok = read_radar_tracks_ok(params)
     lat_delay = fixed_or_learned(inster_mpc_fixed, 'lat_delay', model.lat_delay) + model.LAT_SMOOTH_SECONDS
     if sm.updated["extrinsicsCalibration"] and sm.seen['narrowRoadCameraState'] and sm.seen['deviceState']:
@@ -539,7 +543,8 @@ def main(demo=False):
         rl_inputs = RightInputs(frame_dt=frame_dt, gap_low=blendful_gaps[0], gap_high=blendful_gaps[1], c_set=camera_offset_helper.camera_offset,
                                 c_applied=camera_offset_helper.actual_camera_offset, left_blinker=bool(sm_car.leftBlinker),
                                 right_blinker=bool(sm_car.rightBlinker), radar=radar, lat_active=bool(sm['carControl'].latActive),
-                                driver_torque=float(sm_car.steeringTorque))  # B3c: Keep Right gives way to the driver's torque
+                                driver_torque=float(sm_car.steeringTorque),  # B3c: Keep Right gives way to the driver's torque
+                                road_gate=kr_road_gate, map_marked=map_marked_hint(sm))
 
         def _correction(kappa_m, mo=model_output, mode=blendful_mode, inputs=rl_inputs, v=v_ego, act=blendful_active, t_a=lat_action_t):
           k0 = blendful_ctl.update(mo, v, act, kappa_m, t_a, mode, inputs)

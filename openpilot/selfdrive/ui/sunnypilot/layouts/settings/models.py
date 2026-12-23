@@ -105,7 +105,8 @@ class ModelsLayout(Widget):
 
     self._blendful_desc = tr("Adds a gentle nudge toward lane center on top of the model's own steering, stronger when lane lines are clear." +
                              " Yields around obstacles. Not available with the Default model. <b>Right line</b> keeps the car to the right of the" +
-                             " lane, following the right line or road edge at the gaps below (never left of the lane center). In Right line" +
+                             " lane, following the right line or road edge at the gaps below (never left of the lane center); with" +
+                             " <b>Keep Right only without a centre line</b> (default) only on roads without a centre line. In Right line" +
                              " the nudge toward lane center is given only where both lane lines are clear, or while the left blinker is on." +
                              " Keep Right gives way within about a second while you hold the wheel against it, and comes back as smoothly" +
                              " after you let go. If you clearly hold a different line for a few seconds, Blendful slowly moves its line there" +
@@ -120,6 +121,15 @@ class ModelsLayout(Widget):
                                            style.BUTTON_ACTION_WIDTH, None, True, lambda v: f"{v / 100:.2f} m")
     self.blendful_gap_high = option_item_sp(tr("Right line gap from 120 km/h"), "BlendfulRightGapHigh", 20, 200, gap_desc, 5, None, True, "",
                                             style.BUTTON_ACTION_WIDTH, None, True, lambda v: f"{v / 100:.2f} m")
+    self.kr_marked_roads_off = toggle_item_sp(tr("Keep Right only without a centre line"),
+                                              tr("Right line: Keep Right acts only on roads without a centre line (also with dashed" +
+                                                 " cycle-lane lines or edge lines only). On roads with a centre line and on motorways it" +
+                                                 " fades out over about 100 m once the road has looked like that for about 150 m (50 m on" +
+                                                 " a mapped motorway); the nudge toward lane centre then stays only between two clear lines," +
+                                                 " elsewhere the model's own path. It comes back after about 200 m without a centre line," +
+                                                 " fading in over 100 m, so short unmarked pieces between marked roads keep it off." +
+                                                 " Off: Keep Right on every road, as before."),
+                                              param="KeepRightMarkedRoadsOff")
 
     self.camera_offset = option_item_sp(tr("Adjust Camera Offset"), "CameraOffset", -35, 35,
                                         tr("Virtually shift camera's perspective to move model's center to Left(+ values) or Right (- values)"),
@@ -127,7 +137,7 @@ class ModelsLayout(Widget):
                                         lambda v: f"{v / 100:.2f} m")
 
     self.items = [self.small_model_item, self.big_model_item, self.cancel_download_item, self.download_item, self.refresh_item, self.clear_cache_item,
-                  self.blendful_selector, self.blendful_gap_low, self.blendful_gap_high, self.lane_turn_desire_toggle,
+                  self.blendful_selector, self.blendful_gap_low, self.blendful_gap_high, self.kr_marked_roads_off, self.lane_turn_desire_toggle,
                   self.lane_turn_value_control, self.lagd_toggle, self.delay_control, self.camera_offset]
 
   @staticmethod
@@ -358,6 +368,8 @@ class ModelsLayout(Widget):
     right_line = blendful_allowed and selected == 2
     self.blendful_gap_low.set_visible(right_line)
     self.blendful_gap_high.set_visible(right_line)
+    self.kr_marked_roads_off.action_item.set_state(ui_state.params.get_bool("KeepRightMarkedRoadsOff"))
+    self.kr_marked_roads_off.set_visible(right_line)
 
     blendful_desc = self._blendful_desc if blendful_allowed else \
       f"<b>{tr('Select a non-Default model to use Blendful.')}</b><br><br>{self._blendful_desc}"

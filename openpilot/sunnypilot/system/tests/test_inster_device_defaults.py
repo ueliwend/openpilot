@@ -38,6 +38,9 @@ DEVICE_DEFAULTS = {
   # owner, 16 Nov 2026 (initial set speed): Toggles -> Initial Max Speed (fallback) ranges from 20 km/h, default 20 (was 40); a stored
   # value is kept, also through a start with an unrecognised car (test_existing_store_unchanged)
   "InitialCruiseSpeedKph": 20,
+  # owner, 23 Dec 2026 11:54: Keep Right is switched off on roads with a centre line and on motorways (Right line: Keep Right off on
+  # marked roads, on by default; a stored "off" is kept)
+  "KeepRightMarkedRoadsOff": True,
 }
 # owner, 21 Nov 2026 (E13, standing rule: his newest settings are the branch defaults): values of route 0000006b's initData (22 Nov 2026)
 OWNER_DEFAULTS_22NOV = {

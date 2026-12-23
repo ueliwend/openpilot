@@ -265,6 +265,7 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"BlendfulMode", {PERSISTENT | BACKUP, INT, "1"}},  // 0 = Regular, 1 = Right line (used while Blendful is on); Right line by default since 22 Nov 2026 (owner; was Regular)
     {"BlendfulRightGapLow", {PERSISTENT | BACKUP, FLOAT, "0.4"}},  // Right line: right wheel gap to the line at <= 50 km/h (m); 0.4 by default since 22 Nov 2026 (owner; was 0.5)
     {"BlendfulRightGapHigh", {PERSISTENT | BACKUP, FLOAT, "1.0"}},  // Right line: right wheel gap to the line at >= 100 km/h (m)
+    {"KeepRightMarkedRoadsOff", {PERSISTENT | BACKUP, BOOL, "1"}},  // Right line: Keep Right only without a centre line: it fades out on roads with a centre line and on motorways (owner 23 Dec 2026 11:54)
     {"PlanplusControl", {PERSISTENT | BACKUP, FLOAT, "1.0"}},
 
     // mapd

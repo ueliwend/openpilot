@@ -196,6 +196,35 @@ EPISODE_WIDENING, EPISODE_WIDENING_TIME, EPISODE_MAX = 0.15, 1.0, 300.0  # m, s,
 WIDTH_TAU, WIDTH_STALE, WIDTH_REMEASURE = 10.0, 20.0, 2.0  # s
 # road class (B5 table, C4)
 ROAD_DWELL = 5.0  # s
+# Keep Right off on marked roads (owner 23 Dec 2026 11:54 "yes": Keep Right is switched off on roads with a centre line and on motorways;
+# inster-dev results/2026-12-23_kr_marked_road_gate).  A slow gate per road stretch, by distance, not per frame:
+#  - evidence per frame from the model's lane geometry in the look-ahead window GATE_X: 'marked' = the left inner line is there
+#    (probability smoothstep GATE_LINE_Q) AND it bounds a lane, i.e. the left line lies at most GATE_LANE_W from the right reference (the
+#    right inner line where it is there, else the right road edge moved EDGE_ADJUST in), so a core-lane road (dashed cycle-lane lines, no
+#    centre line) or a road with edge lines only stays 'unmarked'; above GATE_MARKED it counts toward marked, below GATE_UNMARKED toward
+#    unmarked, between it holds.  Optional map hint (RightInputs.map_marked: mapd's speed limit >= GATE_MAP_SPEED or a mapped motorway exit
+#    ahead) counts toward marked over the shorter GATE_MAP_CLOSE, but only while the camera does not see an unmarked road (evidence above
+#    GATE_UNMARKED; review S2: unmarked rural roads with a 100 km/h limit in Austria);
+#  - an evidence integrator z in [0, 1] moves by the distance driven: up over GATE_CLOSE metres of marked evidence, down over GATE_OPEN
+#    metres of unmarked evidence; the gate closes (Keep Right off) when z reaches 1 and opens when it is back at 0 (hysteresis over the
+#    whole range: the gate cannot flip again within min(GATE_CLOSE, GATE_OPEN) metres; standing still moves nothing);
+#  - the factor g fades between 1 and 0 over GATE_FADE metres as a smootherstep of the distance (6p^5 - 15p^4 + 10p^3: value, slope and
+#    curvature continuous at both ends); g multiplies the event factors that hand Keep Right's share back to Regular (like the blinker or a
+#    junction), so with the gate closed only Right line's C2 share is left: Regular's centring between two clear lines, the model's own path
+#    where a line is weak or missing (e.g. a centre line without a right edge line; not Regular's single-line centring, review M1); the
+#    strength filter and the final S-shaper smooth it further.  With the gate open g is exactly 1.0: the car as before, bit for bit (the gate resets and reads nothing else).
+# KeepRightMarkedRoadsOff (BOOL, default on) switches it (RightInputs.road_gate); off = g fades back to 1 and stays there (the class keeps
+# running for the log).
+GATE_X = (9.0, 25.0)  # m, look-ahead window of the lane geometry (model grid points inside it)
+GATE_LINE_Q = (0.35, 0.65)  # left inner line probability: 0 -> 1 (smoothstep)
+GATE_LANE_W = (4.2, 4.7)  # m, left line to the right reference: a lane (1) -> a core lane / the whole road (0) (smoothstep)
+GATE_MARKED, GATE_UNMARKED = 0.7, 0.3  # per-frame evidence thresholds (between: hold)
+GATE_CLOSE = 150.0  # m of marked evidence to close the gate (Keep Right off)
+GATE_OPEN = 200.0  # m of unmarked evidence to open it again
+GATE_MAP_CLOSE = 50.0  # m with the map hint to close it
+GATE_MAP_SPEED = 100.0 / 3.6  # m/s, mapd speed limit at or above which the map hint holds
+GATE_FADE = 100.0  # m, the fade of g in either direction
+GATE_KR_ON, GATE_KR_OFF = 0, 1  # gate state (log): Keep Right allowed / switched off (marked road)
 # yield trigger aggregation (B6 / C8; review B1, N10)
 SIDE_RIGHT, SIDE_LEFT = 1, -1
 BOTH_SIDES = (SIDE_RIGHT, SIDE_LEFT)
@@ -636,6 +665,85 @@ class RoadClass:
     return int(self.cls)
 
 
+def smootherstep(z):
+  z = float(np.clip(z, 0.0, 1.0))
+  return z * z * z * (z * (6.0 * z - 15.0) + 10.0)
+
+
+def gate_evidence(lines: np.ndarray, probs: np.ndarray, edges: np.ndarray | None) -> float:
+  """Per-frame 'marked road' evidence in [0, 1] (ROAD_GATE): left inner line there x it bounds a lane.  lines: lane line y 4 x NX
+  (model frame, y > 0 right), probs: the four lane line probabilities, edges: road edge y 2 x NX or None.  Non-finite input: 0.5 (hold)."""
+  win = (X_IDXS >= GATE_X[0]) & (X_IDXS <= GATE_X[1])
+  p_l = float(probs[1])
+  if not np.isfinite(p_l):
+    return 0.5
+  q_line = float(ss((p_l - GATE_LINE_Q[0]) / (GATE_LINE_Q[1] - GATE_LINE_Q[0])))
+  if q_line <= 0.0:
+    return 0.0
+  y_l = lines[1][win]
+  p_r = float(probs[2])
+  if np.isfinite(p_r) and p_r >= 0.5:
+    y_r = lines[2][win]
+  elif edges is not None:
+    y_r = edges[1][win] - EDGE_ADJUST
+  else:
+    return 0.5
+  w = float(np.median(y_r - y_l))
+  if not np.isfinite(w):
+    return 0.5
+  q_lane = 1.0 - float(ss((w - GATE_LANE_W[0]) / (GATE_LANE_W[1] - GATE_LANE_W[0])))
+  return q_line * q_lane
+
+
+GATE_MAP_AGE = 3.0  # s: an older liveMapDataSP gives no map hint
+
+
+def map_marked_hint(sm) -> bool:
+  """RoadGate's map hint from mapd's liveMapDataSP (a SubMaster that holds it): a mapped motorway exit ahead on the car's carriageway, or
+  a valid map speed limit of at least GATE_MAP_SPEED (motorways and expressways).  False without a recent message (no mapd, no map)."""
+  try:
+    if not sm.seen['liveMapDataSP'] or time.monotonic() - sm.recv_time['liveMapDataSP'] > GATE_MAP_AGE:
+      return False
+    m = sm['liveMapDataSP']
+    return bool(m.motorwayExitAheadLeft or m.motorwayExitAheadRight or (m.speedLimitValid and m.speedLimit >= GATE_MAP_SPEED))
+  except (KeyError, AttributeError):
+    return False
+
+
+class RoadGate:
+  """Keep Right off on marked roads (ROAD_GATE; owner 23 Dec 2026 11:54): evidence integrator over distance with hysteresis over its whole
+  range, and a distance smootherstep fade of the factor g (1 = Keep Right allowed, 0 = off)."""
+  def __init__(self):
+    self.z = 0.0  # evidence integrator: 0 = unmarked stretch, 1 = marked stretch
+    self.state = GATE_KR_ON
+    self.p = 0.0  # fade progress: 0 = g 1, 1 = g 0
+    self.g = 1.0
+    self.e = 0.5  # last frame's evidence (log)
+    self.map = False  # last frame's map hint (log)
+
+  def update(self, e: float, map_marked: bool, ds: float, enabled: bool = True) -> float:
+    """e: gate_evidence of the frame, map_marked: the map hint, ds: metres driven this frame (>= 0).  Returns g (1.0 exactly while the
+    gate is open and not fading, or while disabled)."""
+    ds = max(float(ds), 0.0) if np.isfinite(ds) else 0.0
+    self.e = float(e)
+    self.map = bool(map_marked)
+    if map_marked and e > GATE_UNMARKED:  # the map hint only speeds up a camera that does not see an unmarked road (review S2)
+      self.z = min(1.0, self.z + ds / GATE_MAP_CLOSE)
+    elif e >= GATE_MARKED:
+      self.z = min(1.0, self.z + ds / GATE_CLOSE)
+    elif e <= GATE_UNMARKED:
+      self.z = max(0.0, self.z - ds / GATE_OPEN)
+    if self.state == GATE_KR_ON and self.z >= 1.0:
+      self.state = GATE_KR_OFF
+    elif self.state == GATE_KR_OFF and self.z <= 0.0:
+      self.state = GATE_KR_ON
+    target = 1.0 if (enabled and self.state == GATE_KR_OFF) else 0.0
+    step = ds / GATE_FADE
+    self.p = min(target, self.p + step) if self.p < target else max(target, self.p - step)
+    self.g = 1.0 if self.p <= 0.0 else 1.0 - smootherstep(self.p)
+    return self.g
+
+
 # ---------------------------------------------------------------------------------------------------------------------------------
 # shape detectors (B7)
 def bend_score(x: np.ndarray, y_right: np.ndarray, y_ref: np.ndarray, v_ego: float) -> tuple[float, float, float, float]:
@@ -1044,6 +1152,11 @@ class RightInputs:
   lat_active: bool = True  # carControl.latActive: the car follows the correction (fix 1: the own-move estimate is frozen while False)
   driver_torque: float = 0.0  # B3c: carState.steeringTorque, raw (> 0 = the driver steers left)
   radar: RadarFrame | None = None  # the newest radarTracks message (B6a); None = no radar data: f_radar = 0, Right line = Regular
+  # KeepRightMarkedRoadsOff: Keep Right off on marked roads (RoadGate).  modeld passes the param (default on); direct callers (unit tests
+  # of the other parts, replays) get off, so their frames are the car before the gate, bit for bit
+  road_gate: bool = False
+  map_marked: bool = False  # map hint for RoadGate: mapd's speed limit >= GATE_MAP_SPEED or a mapped motorway exit ahead
+  gate_factor: float = 1.0  # RoadGate's factor g of this frame, set by BlendfulCorrection (direct callers: 1 = no gate)
 
 
 @dataclass
@@ -1337,6 +1450,8 @@ class RightLineBlendful:
     qa_now = strength_from_confidence(q_R)  # rev 7: replaces the confidence gate's on / off curve
     f_ep = 0.0 if jn_active else 1.0
     f_event = f_bend_t * f_jump_t * f_plaus_t * self.f_blink * f_yl * f_ep * f_radar  # these factors hand back to Regular
+    if p.gate_factor != 1.0:  # RoadGate (Keep Right off on marked roads): with the gate open the frame is the car as before, bit for bit
+      f_event *= float(np.clip(p.gate_factor, 0.0, 1.0))
     if force_regular or fading:
       f_event = 0.0
     # rev 9b: the confidence part slow both ways; the event part falls at today's speed and rises slowly
@@ -1647,6 +1762,7 @@ class BlendfulCorrection:
     self.update_ms = 0.0  # time of the whole last update (S5); fill_log consumes it
     self.driver = DriverLine()  # the driver's line (DRIVER_LINE): one offset, added once to the final correction target
     self.k_drv = 0.0  # its share of the last frame's target k0 (log / tests)
+    self.gate = RoadGate()  # Keep Right off on marked roads: here, so the instance's resets (mode switch, lane change) keep the road's state
 
   @property
   def releasing(self) -> bool:
@@ -1702,6 +1818,23 @@ class BlendfulCorrection:
     self.k0 = self.c / self.gain
     return self.k0
 
+  def _update_gate(self, mo: dict, v_ego: float, p: RightInputs) -> None:
+    """RoadGate (Keep Right off on marked roads): evidence from this frame's lane geometry, distance from vEgo and the frame interval;
+    sets p.gate_factor.  A frame without usable lines holds (evidence 0.5); standing still moves nothing."""
+    dt = float(p.frame_dt) if 0.2 * DT_MDL <= p.frame_dt <= 5.0 * DT_MDL else DT_MDL
+    ds = max(float(v_ego), 0.0) * dt if np.isfinite(v_ego) else 0.0
+    e = 0.5
+    try:
+      lines = mo['lane_lines'][0, :, :, 0]
+      probs = mo['lane_lines_prob'][0, 1::2]
+      edges = mo['road_edges'][0, :, :, 0] if 'road_edges' in mo else None
+      e = gate_evidence(lines, probs, edges)
+    except (KeyError, IndexError, ValueError):
+      pass
+    if not np.isfinite(e):
+      e = 0.5
+    p.gate_factor = self.gate.update(e, bool(p.map_marked), ds, enabled=bool(p.road_gate))
+
   def _gain(self, mo: dict, lat_action_t: float, valid: bool) -> bool:
     """F per frame with the plan's own v_x (C11), kept from the last frame where it is finite; returns whether this frame's F is."""
     gain = instant_gain(self.v_limit, lat_action_t, mo['plan'][0][:, Plan.VELOCITY.start]) if valid else float('nan')
@@ -1717,6 +1850,7 @@ class BlendfulCorrection:
     if np.isfinite(v_ego):
       self.v_limit = max(float(v_ego), 1.0)
     v_lim = self.v_limit
+    self._update_gate(mo, v_ego, p)
     if mode == MODE_OFF:
       self._gain(mo, lat_action_t, finite_model_inputs(mo, lat_action_t, right_line=False))
       f = self.gain
@@ -1872,6 +2006,12 @@ def fill_log(builder, ctl: BlendfulCorrection, mode: int, v_ego: float) -> None:
   builder.blendfulHandOver = bool(ctl.hand_over)
   builder.blendfulHandOverCorrection = float(ctl.hand_over_c)
   builder.blendfulHandOverTime = float(ctl.hand_over_time)
+  gt = ctl.gate  # Keep Right off on marked roads (RoadGate); every mode, so the road's state is visible before Right line acts
+  builder.blendfulRoadGate = float(gt.g)
+  builder.blendfulRoadGateState = int(gt.state)
+  builder.blendfulRoadGateEvidence = float(gt.z)
+  builder.blendfulRoadGateFrame = float(gt.e)
+  builder.blendfulRoadGateMap = bool(gt.map)
   lg = ctl.result.log
   if mode == MODE_OFF or not lg:
     return
