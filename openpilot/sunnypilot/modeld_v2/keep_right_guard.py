@@ -10,8 +10,8 @@ curvature to NaN. Each model frame now goes through KeepRightGuard.action:
   action and the published plan are bit for bit the same;
 - an exception, a non-finite correction (k0, F), or a non-finite desired curvature while the stock path's own curvature is finite:
   Keep Right is off for the rest of the drive (no retry while driving), the traceback goes to the log, its name is published in
-  modelDataV2SP.insterAddOnsOff (selfdrived shows the visual alert insterAddOnFault, no sound) and the plan of this frame is the model's
-  own plan, untouched by the faulty frame;
+  modelDataV2SP.insterAddOnsOff (selfdrived shows the visual alert insterAddOnFault, no sound); nothing of the faulty frame reaches the
+  published plan (it is the model's own plan shifted by the release glide's first step, below);
 - the correction the car was steering with at that moment (c = F k0, curvature) is not dropped in one frame: it is released to 0 by a
   critically damped second-order glide started from its last value and rate (value and rate continuous: no step in the curvature or its
   rate; peak lateral jerk of the release about Keep Right's own release limit, 2 m/s^3 at the speed of the fault). The glide uses only the

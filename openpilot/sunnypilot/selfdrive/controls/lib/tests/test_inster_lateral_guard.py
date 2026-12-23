@@ -200,6 +200,19 @@ def test_nonfinite_stock_input_is_not_blamed():
   assert g2.guards.names in ([], [G_LATERAL])
 
 
+def test_second_fault_on_the_fallback_never_latches_zero_torque():
+  """review R2-1: after the switch to the stock controller, one NaN roll poisons stock v0's own measurement filter (upstream; reset() does
+  not clear it): the fallback is rebuilt fresh, steering goes on (only that step is non-finite, controlsd zeroes it)"""
+  lac, VM = car_config()
+  g = _guard(lac)
+  out, cur = drive(lac, VM, guard=g, fault='raise', nan_roll_at=AT + 100)
+  assert g.guards.names == [G_LATERAL] and cur is g.stock
+  assert g.stock_rebuilt >= 1
+  bad = [k for k, (t, _) in enumerate(out) if not math.isfinite(t)]
+  assert all(k in (AT + 100, AT + 101) for k in bad), bad
+  assert any(abs(t) > 0.01 for t, _ in out[AT + 110:])
+
+
 def test_crawl_plan_guard_falls_back_to_the_model_curvature():
   lac, _ = car_config()
   g = _guard(lac)

@@ -14,7 +14,7 @@ ends controlsd (steering and speed control gone for the drive) and a non-finite 
   controlsd keeps everything else as it was (the held learned values, the crawl plan). The car side limits the change of the command as
   always (ramp 3 up / 6 down raw per 10 ms, cap 409, panda).
 - the stock fallback itself is handled as controlsd handles any controller today: a non-finite command is set to 0 by controlsd for that
-  cycle (not latched), an exception ends controlsd (the stock loud disengage). Whether a non-finite steering command should sound is the
+  cycle (not latched: if its own state went non-finite it is rebuilt fresh), an exception ends controlsd (the stock loud disengage). Whether a non-finite steering command should sound is the
   owner's question (RESULT.md).
 - a non-finite stock input is not blamed on the Inster controller: controlsd's own zeroing handles that cycle, the controller stays on
   (the same rule as push 20's `inputs`). If such an input left the controller's own history non-finite and it then gives non-finite
@@ -49,7 +49,9 @@ class InsterLateralGuard:
 
   def __init__(self, lac, make_stock):
     self.guards = AddOnGuards("controlsd")
+    self.make_stock = make_stock
     self.stock = make_stock() if inster_controller(lac) else None
+    self.stock_rebuilt = 0  # times the fallback was rebuilt after its own state went non-finite (review R2-1)
 
   @property
   def active(self) -> bool:
@@ -60,8 +62,20 @@ class InsterLateralGuard:
     """lac.update(*args) under containment.  Returns (controller in use from now on, (torque, angle, log)).  inputs: a callable giving
     stock_inputs(...) (evaluated only after a non-finite command).  prime_stock(stock) gives the stock controller the current torque
     parameters, model and lag before its first update."""
-    if not self.active:
-      return lac, lac.update(*args)  # not the Inster controller, or the stock fallback after a fault: the plain call, as today
+    if self.stock is None:
+      return lac, lac.update(*args)  # not the Inster controller: the plain call, as today
+    if not self.guards.ok(G_LATERAL):
+      # the stock fallback after a fault: the plain call (a non-finite command is zeroed by controlsd for that cycle, an exception ends
+      # controlsd, as today); if its command is non-finite while every input is finite, its own state is (upstream v0 keeps a NaN in its
+      # measurement filter, reset() does not clear it): a fresh one, primed, from the next cycle (review R2-1)
+      out = lac.update(*args)
+      if not _outputs_finite(out) and finite(inputs()):
+        cloudlog.error("inster lateral fallback: stock controller state not finite, rebuilt")
+        self.stock = self.make_stock()
+        self.stock_rebuilt += 1
+        prime_stock(self.stock)
+        return self.stock, out
+      return lac, out
     try:
       out = lac.update(*args)
       if _outputs_finite(out) or not finite(inputs()):
