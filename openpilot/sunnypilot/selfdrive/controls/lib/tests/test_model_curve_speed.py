@@ -253,7 +253,7 @@ def make_sm(planner, i, v, d_curve):
   sm = FakeSM(**{
     planner.gps_service: SimpleNamespace(latitude=0.0, longitude=0.0, bearingDeg=0.0, horizontalAccuracy=0.0, verticalAccuracy=1.1, hasFix=True),
     'carControl': SimpleNamespace(enabled=True, cruiseControl=SimpleNamespace(override=False)),
-    'carState': SimpleNamespace(gasPressed=False, vEgo=v, vCruise=80.0),
+    'carState': SimpleNamespace(gasPressed=False, vEgo=v, aEgo=0.0, vCruise=80.0),
     'modelV2': SimpleNamespace(position=SimpleNamespace(x=xs), orientationRate=SimpleNamespace(z=r), velocity=SimpleNamespace(x=vv)),
   })
   sm.logMonoTime['modelV2'] = 1_000_000_000 + i * 50_000_000
