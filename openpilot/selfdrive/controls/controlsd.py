@@ -24,7 +24,7 @@ from openpilot.selfdrive.locationd.helpers import PoseCalibrator, Pose
 
 from openpilot.sunnypilot.selfdrive.controls.controlsd_ext import ControlsExt
 from openpilot.sunnypilot.selfdrive.controls.lib.inster_lateral import crawl_plan_curvature, fixed_or_learned, max_lateral_accel_no_roll
-from openpilot.sunnypilot.selfdrive.controls.lib.inster_lateral_guard import G_CRAWL, InsterLateralGuard
+from openpilot.sunnypilot.selfdrive.controls.lib.inster_lateral_guard import G_CRAWL, InsterLateralGuard, stock_inputs
 from openpilot.sunnypilot.selfdrive.controls.lib.latcontrol_torque_v0 import LatControlTorque as LatControlTorqueV0
 
 State = log.SelfdriveState.OpenpilotState
@@ -92,10 +92,11 @@ class Controls(ControlsExt):
                                      torque_params.frictionCoefficientFiltered)
       stock.extension.update_limits()
     stock.extension.update_model_v2(self.sm['modelV2'])
-    stock.extension.update_lateral_lag(self.lat_delay)
+    stock.extension.update_lateral_lag(fixed_or_learned(self.inster_mpc_fixed, 'lat_delay', self.lat_delay))
 
   def _follow_lateral_guard(self) -> None:
-    """after a fault of the Inster controller: the stock controller from now on, with the learners' values and no crawl plan"""
+    """after a fault of the Inster controller: the stock controller from now on (controlsd's held learned values and crawl plan stay as
+    they were: no step in the steer ratio or delay at the switch, review R1 S3)"""
     stock = self.lat_guard.stock
     if stock is not None and not self.lat_guard.active and self.LaC is not stock:
       try:
@@ -103,9 +104,6 @@ class Controls(ControlsExt):
       except Exception:  # noqa: BLE001
         cloudlog.exception("inster lateral fallback: priming the stock controller failed")
       self.LaC = stock
-    if self.LaC is stock:
-      self.inster_crawl_plan = False
-      self.inster_mpc_fixed = None
 
   def update(self):
     self.sm.update(15)
@@ -195,7 +193,7 @@ class Controls(ControlsExt):
                 curvature_limited, lat_delay)
     # Inster controller: under its fault containment (inster_lateral_guard.py); any other controller: the plain call
     self.LaC, (steer, lateral_output, lac_log) = self.lat_guard.update(
-      self.LaC, lac_args, (CS.vEgo, CS.steeringAngleDeg, self.desired_curvature, lat_delay), self._prime_stock_lateral)
+      self.LaC, lac_args, lambda: stock_inputs(CS, lp, self.VM, self.desired_curvature, lat_delay, self.LaC), self._prime_stock_lateral)
     self._follow_lateral_guard()
     actuators.torque = float(steer)
     if self.CP.steerControlType == car.CarParams.SteerControlType.curvature:

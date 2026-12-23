@@ -166,7 +166,8 @@ class TorqueSettingsLayout(Widget):
                              "(from about 20-60 raw of hand torque) its integrator stops building up against you, and when you clearly " +
                              "override (150-250 raw against its request) the whole request fades out quickly and comes back smoothly " +
                              "after you let go. A hand resting on the wheel with some weight therefore moves the car more than before " +
-                             "(simulation, straight road at 50 km/h: about 2 m sideways in 4 s at a steady 120 raw, 0.4 m without this). Off: " +
+                             "(simulation, straight road, a steady 120 raw: about 2 m sideways in 4 s at 50 km/h and 3 m at 100 km/h; without " +
+                             "this 0.4 m and 1 m). Off: " +
                              "the " +
                              "controller works against your hand as before 22 Dec 2026 (its integrator still holds while you steer). " +
                              "Takes effect at the next drive. Not validated on the car. On by default."),

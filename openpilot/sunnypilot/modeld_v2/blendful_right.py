@@ -123,6 +123,7 @@ DRIVER_YIELD_TAU_RISE = SMOOTH_STAGE_TAU  # s, first stage of the return after t
 #  - smoothness: every step of the target rate passes two first-order stages, so delta's rate is C1 and delta C2; the delivered correction
 #    passes the final limiter as before
 DRIVER_LINE = True  # False = off (the class is not consulted: the car as before, bit for bit)
+DRIVER_LINE_OFF_DONE = 1e-4  # m (and m/s): setting off, an adopted line this close to 0 ends (task 2026-12-23-04)
 DRIVER_LINE_TORQUE_TAU = 0.5  # s, first-order filter of carState.steeringTorque (the resting hand's zero-mean jitter)
 DRIVER_LINE_ENGAGE = 50.0  # raw: the filtered torque above this in one direction counts toward the onset distance
 # onset distance held above DRIVER_LINE_ENGAGE (m): engagement 0 -> 1 (smoothstep) between a + b v and c + d v (straight lines in v, one
@@ -1157,8 +1158,8 @@ class RightInputs:
   road_gate: bool = False
   map_marked: bool = False  # map hint for RoadGate: mapd's speed limit >= GATE_MAP_SPEED or a mapped motorway exit ahead
   gate_factor: float = 1.0  # RoadGate's factor g of this frame, set by BlendfulCorrection (direct callers: 1 = no gate)
-  # KeepRightDriverLine (setting, default on; task 2026-12-23-04): follow the driver's line.  Off = the class is reset every frame (as at a
-  # lane change), an adopted line is released through the final limiter
+  # KeepRightDriverLine (setting, default on; task 2026-12-23-04): follow the driver's line.  Off = nothing adopted, an adopted line
+  # returns as at a blinker
   driver_line: bool = True
 
 
@@ -1919,8 +1920,14 @@ class BlendfulCorrection:
       # adopted line is forgotten, not re-applied when the yield ends
       event = bool(p.left_blinker or p.right_blinker or res.episode or res.no_growth or res.own_yield or
                    (right_runs and res.log.get('f_jump', 1.0) == 0.0))
-      delta = self.driver.update(mo, v_lim, p.driver_torque, dt_d, run=bool(p.lat_active) and not res.fading and bool(p.driver_line),
-                                 event=event)
+      # setting KeepRightDriverLine off (task 2026-12-23-04): no adoption, an adopted line returns as at a blinker (event rate, its two
+      # stages: no step in the correction or its rate, review R1 S2); within DRIVER_LINE_OFF_DONE of 0 the class is reset (a step below
+      # 1e-6 1/m).  From the start of a drive it stays exactly 0: the car before push 18, bit for bit
+      off = not p.driver_line
+      delta = self.driver.update(mo, v_lim, p.driver_torque, dt_d, run=bool(p.lat_active) and not res.fading, event=event or off)
+      if off and delta != 0.0 and abs(delta) < DRIVER_LINE_OFF_DONE and abs(self.driver.rate) < DRIVER_LINE_OFF_DONE:
+        self.driver.reset()
+        delta = 0.0
       if delta != 0.0:
         self.k_drv = 6.0 * driver_line_fit_gain(v_lim) * delta / profile_length(v_lim) ** 2
         k0_target = k0_target + self.k_drv

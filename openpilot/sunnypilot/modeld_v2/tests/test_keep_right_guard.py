@@ -133,6 +133,23 @@ class _StockOnly(Car):
     return act
 
 
+def test_model_nan_during_the_glide_does_not_drop_it():
+  """review R1 S1: a non-finite model frame during the release glide: that frame is the stock path on the model's own plan, the glide
+  goes on afterwards (no drop of the rest of the correction in one frame)"""
+  car = Car(fault='raise', at=100)
+  run(car, n=103)
+  c_before = car.guard.c
+  assert c_before != 0.0
+
+  def nan_plan(i, mo):
+    if i == 0:
+      mo['plan'][0, :, :] = np.nan
+  out = run(car, n=2, mutate=nan_plan)
+  assert not np.isfinite(out[0][0])  # the model's own NaN (controlsd's zeroing handles it, as today)
+  assert car.guard.c != 0.0 and abs(car.guard.c) < abs(c_before)  # still gliding
+  assert np.isfinite(out[1][0])
+
+
 def test_plan_shift_raising_goes_to_stock_at_once(monkeypatch):
   m = load_modeld()
   car = Car()

@@ -113,6 +113,7 @@ class KeepRightGuard:
     """a frame after a fault: the release glide while it runs, then the stock path"""
     if self.c == 0.0:
       return stock()
+    plan0 = model_output['plan']
     try:
       w, dt = self.omega, DT_FRAME
       # critically damped: c'' = -2 w c' - w^2 c, semi-implicit step (stable for every w dt)
@@ -127,8 +128,13 @@ class KeepRightGuard:
                                         correction=lambda _kappa_m: (k0, self.gain))
       if _finite(act.desiredCurvature):
         return act
+      # the model's own output is not finite this frame (not the glide's doing): the stock path for this frame on the model's own plan,
+      # the glide goes on next frame (review R1 S1)
+      model_output['plan'] = plan0
+      return stock()
     except Exception:  # noqa: BLE001
       cloudlog.exception("keepRight fault release failed: stock path at once")
+    model_output['plan'] = plan0
     self.c = self.c_rate = 0.0
     return stock()
 

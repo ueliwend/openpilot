@@ -13,7 +13,8 @@ the road has been driven for 30 s; this file states it and pins it):
   ego lines) and an adopted line returns.
 - Regular mode: no Keep Right; the driver's line acts wherever both ego lines are clear (the gate only scales Keep Right's share).
 - Blendful Off: nothing (modeld does not consult the class).
-- setting KeepRightDriverLine off: nothing is adopted in any class; an adopted line is released through the final limiter (no step).
+- setting KeepRightDriverLine off: nothing is adopted in any class; an adopted line returns as at a blinker (no step in the
+  correction or its rate).
 Offline only; not validated on the car.
 """
 import numpy as np
@@ -42,11 +43,11 @@ def seconds(s):
   return int(round(s / DT_MDL))
 
 
-def drive(road, mode=MODE_RIGHT, torque=TQ, driver_line=True, driver_line_off_at=None):
+def drive(road, mode=MODE_RIGHT, torque=TQ, driver_line=True, driver_line_off_at=None, t_hold=T_HOLD):
   kw, maph, _, _ = ROADS[road]
   ctl = BlendfulCorrection()
   rows = []
-  for k in range(seconds(T_ROAD + T_HOLD)):
+  for k in range(seconds(T_ROAD + t_hold)):
     tq = torque if k >= seconds(T_ROAD) else 0.0
     dl = driver_line if driver_line_off_at is None else k < driver_line_off_at
     sc = Scene(v=V, **kw)
@@ -99,13 +100,15 @@ def test_setting_off_adopts_nothing(road, monkeypatch):
 
 def test_setting_off_mid_drive_releases_without_a_step():
   k_off = seconds(T_ROAD + 25.0)
-  on = drive('centre_line', mode=MODE_REGULAR, driver_line_off_at=k_off)
+  on = drive('centre_line', mode=MODE_REGULAR, driver_line_off_at=k_off, t_hold=T_HOLD + 60.0)  # he keeps holding: no new adoption
   assert on[k_off - 1, 2] < -0.15  # adopted before the switch
   assert on[-1, 2] == 0.0 and on[-1, 1] == 0.0
   c = on[:, 0]
   step = np.max(np.abs(np.diff(c[k_off - 2:])))
   vv = max(V, 1.0)
-  assert step <= br.RELEASE / vv ** 2 * DT_MDL * (1 + 1e-9)  # the final limiter's release rate: no step in the correction
+  assert step <= br.RELEASE / vv ** 2 * DT_MDL * (1 + 1e-9)  # within the final limiter's release rate: no step in the correction
+  dc = np.diff(c) / DT_MDL
+  assert np.max(np.abs(np.diff(dc[k_off - 5:]))) < 1e-4  # no step in its rate either (review R1 S2; as test_held_line_shifts...)
 
 
 def test_default_setting_is_on_and_bit_identical():

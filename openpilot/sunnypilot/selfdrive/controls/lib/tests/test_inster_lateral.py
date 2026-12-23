@@ -1760,11 +1760,15 @@ class TestInsterCrawlPlan(OpenpilotTestCase):
 
       class SM(dict):
         valid = {"lateralManeuverPlan": man}
+      # task 2026-12-23-04: the crawl plan runs under the lateral fault guard (healthy: the plain call's own result)
+      from openpilot.sunnypilot.selfdrive.controls.lib.inster_guard import AddOnGuards
+      from openpilot.sunnypilot.selfdrive.controls.lib.inster_lateral_guard import G_CRAWL
       ctl = types.SimpleNamespace(sm=SM(lateralManeuverPlan=types.SimpleNamespace(desiredCurvature=mplan)), curvature=meas,
-                                  desired_curvature=prev, inster_crawl_plan=flag)
+                                  desired_curvature=prev, inster_crawl_plan=flag,
+                                  lat_guard=types.SimpleNamespace(guards=AddOnGuards("controlsd")))
       env = {"self": ctl, "CC": types.SimpleNamespace(latActive=lat), "CS": types.SimpleNamespace(vEgo=v, steeringPressed=pressed),
              "model_v2": types.SimpleNamespace(action=types.SimpleNamespace(desiredCurvature=model)),
-             "crawl_plan_curvature": crawl_plan_curvature, "DT_CTRL": DT_CTRL}
+             "crawl_plan_curvature": crawl_plan_curvature, "DT_CTRL": DT_CTRL, "G_CRAWL": G_CRAWL}
       exec(code, env)
       if man:
         expected = mplan if lat else meas

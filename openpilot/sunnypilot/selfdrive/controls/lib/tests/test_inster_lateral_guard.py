@@ -12,8 +12,8 @@ import pytest
 from opendbc.car.hyundai.values import CAR as HYUNDAI
 from openpilot.cereal import custom, log, messaging
 from openpilot.common.realtime import DT_CTRL
-from openpilot.sunnypilot.selfdrive.controls.lib.inster_lateral_guard import G_CRAWL, G_LATERAL, G_LATERAL_STOCK, InsterLateralGuard, \
-  inster_controller
+from openpilot.sunnypilot.selfdrive.controls.lib.inster_lateral_guard import G_CRAWL, G_LATERAL, InsterLateralGuard, inster_controller, \
+  stock_inputs
 from openpilot.sunnypilot.selfdrive.controls.lib.latcontrol_torque_v0 import LatControlTorque as LatControlTorqueV0
 from openpilot.sunnypilot.selfdrive.controls.lib.tests.test_inster_lateral import _make_v0, INSTER_KEYS, MPC_KEY, MPC_RAMP_KEY
 from opendbc.car.structs import car
@@ -26,7 +26,7 @@ def car_config():
   return _make_v0(HYUNDAI.HYUNDAI_INSTER, on=INSTER_KEYS + (MPC_KEY,), ctrl=1, defaults=(MPC_RAMP_KEY,))
 
 
-def inputs(k, VM, nan_curvature=False):
+def inputs(k, VM, nan_curvature=False, nan_roll=False):
   t = k * DT_CTRL
   CS = car.CarState.new_message()
   CS.vEgo = 12.0 + 4.0 * math.sin(0.2 * t)
@@ -36,13 +36,15 @@ def inputs(k, VM, nan_curvature=False):
   CS.steeringTorque = 30.0 * math.sin(0.3 * t)
   CS.steeringPressed = False
   lp = log.VehicleParameters.new_message()
+  if nan_roll:
+    lp.roll = math.nan
   active = not (600 <= k < 650)
   if nan_curvature:
     dc = math.nan
-  return (active, CS, VM, lp, False, dc, None, False, 0.2), (CS.vEgo, CS.steeringAngleDeg, dc, 0.2)
+  return (active, CS, VM, lp, False, dc, None, False, 0.2), None
 
 
-def drive(lac, VM, guard=None, fault=None, at=AT, n=N, stock_fault=None, nan_input_at=None):
+def drive(lac, VM, guard=None, fault=None, at=AT, n=N, stock_fault=None, nan_input_at=None, nan_roll_at=None):
   """every step's (torque, angle) through the guard (or the plain call); fault: 'raise' / 'nan' in the Inster controller from step `at`,
   'reset' a raise in its reset; stock_fault: the same in the fallback"""
   if fault in ('raise', 'nan'):
@@ -65,9 +67,17 @@ def drive(lac, VM, guard=None, fault=None, at=AT, n=N, stock_fault=None, nan_inp
     def bad_stock(*a):
       raise RuntimeError("injected fault in the stock controller")
     guard.stock.update = bad_stock
+  if guard is not None and stock_fault == 'nan':
+    orig_stock = guard.stock.update
+
+    def nan_stock(*a, k=[0]):
+      k[0] += 1
+      out = orig_stock(*a)
+      return (math.nan, out[1], out[2]) if k[0] == 3 else out
+    guard.stock.update = nan_stock
   out, cur = [], lac
   for k in range(n):
-    args, stock_in = inputs(k, VM, nan_curvature=(k == nan_input_at))
+    args, _ = inputs(k, VM, nan_curvature=(k == nan_input_at), nan_roll=(k == nan_roll_at))
     if not args[0]:
       if guard is None:
         cur.reset()
@@ -78,7 +88,7 @@ def drive(lac, VM, guard=None, fault=None, at=AT, n=N, stock_fault=None, nan_inp
     if guard is None:
       o = cur.update(*args)
     else:
-      cur, o = guard.update(cur, args, stock_in, lambda s: None)
+      cur, o = guard.update(cur, args, lambda a=args, c=cur: stock_inputs(a[1], a[3], a[2], a[5], a[8], c), lambda s: None)
     out.append((o[0], o[1]))
   return out, cur
 
@@ -150,12 +160,29 @@ def test_reset_fault_switches_to_stock():
   assert all(math.isfinite(t) for t, _ in out)
 
 
-def test_fallback_fault_gives_zero_torque():
+def test_fallback_is_handled_as_today():
+  """the stock fallback is not wrapped (review R1 M1): its exception ends the step as today (controlsd ends: the stock loud disengage);
+  a non-finite command of it is returned as is for that step (controlsd sets 0, as today) and nothing is latched"""
   lac, VM = car_config()
   g = _guard(lac)
-  out, _ = drive(lac, VM, guard=g, fault='raise', stock_fault='raise')
-  assert g.guards.names == [G_LATERAL, G_LATERAL_STOCK]
-  assert all(t == 0.0 for t, _ in out[AT:])
+  with pytest.raises(RuntimeError, match="stock controller"):
+    drive(lac, VM, guard=g, fault='raise', stock_fault='raise')
+  lac2, VM2 = car_config()
+  g2 = _guard(lac2)
+  out, cur = drive(lac2, VM2, guard=g2, fault='raise', stock_fault='nan')
+  assert g2.guards.names == [G_LATERAL] and cur is g2.stock
+  bad = [k for k, (t, _) in enumerate(out) if not math.isfinite(t)]
+  assert bad == [AT + 2]  # the one non-finite step of the fallback; every later one finite (nothing latched)
+
+
+def test_one_step_nan_roll_never_latches_zero_torque():
+  """review R1 M1: one NaN in vehicleParameters.roll for one step: that step is not blamed (the stock input is not finite); if it left the
+  controller's own history non-finite, it is switched to a fresh stock controller: every later command is finite"""
+  lac, VM = car_config()
+  g = _guard(lac)
+  out, _ = drive(lac, VM, guard=g, nan_roll_at=300)
+  assert all(math.isfinite(t) for k, (t, _) in enumerate(out) if k != 300)
+  assert any(abs(t) > 0.01 for t, _ in out[310:])
 
 
 def test_nonfinite_stock_input_is_not_blamed():

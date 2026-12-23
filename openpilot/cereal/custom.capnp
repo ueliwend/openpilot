@@ -517,8 +517,8 @@ struct CarControlSP @0xa5cd762cd951a455 {
   leadTwo @3 :LeadData;
   intelligentCruiseButtonManagement @4 :IntelligentCruiseButtonManagement;
   # Inster fault containment (inster-dev task controller-tuning 2026-12-23-04): controlsd's lateral add-ons switched off for this drive
-  # after an exception or a non-finite value ("lateral": the Inster steering controller, stock v0 torque controller in its place;
-  # "lateralStock": that fallback failed too, torque 0; "crawlPlan"); empty on a healthy drive. selfdrived shows insterAddOnFault
+  # after an exception or a non-finite value ("lateral": the Inster steering controller, the stock v0 torque controller in its place;
+  # "crawlPlan"); empty on a healthy drive. selfdrived shows insterAddOnFault
   insterAddOnsOff @5 :List(Text);
 
   struct Param {
