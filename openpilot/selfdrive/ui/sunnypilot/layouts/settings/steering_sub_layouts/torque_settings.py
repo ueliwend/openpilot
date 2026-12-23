@@ -13,7 +13,7 @@ import pyray as rl
 from openpilot.common.basedir import BASEDIR
 from openpilot.selfdrive.ui.ui_state import ui_state
 from openpilot.sunnypilot.selfdrive.controls.lib.inster_lateral import LATERAL_CONTROLLER_PARAM, LATERAL_PID, MPC_PARAM, MPC_RAMP_PARAM, \
-  SOFT_P_PARAM, angle_lateral_controller, is_inster
+  SOFT_P_PARAM, COOP_PARAM, angle_lateral_controller, is_inster
 from openpilot.system.ui.lib.application import gui_app, FontWeight
 from openpilot.system.ui.lib.multilang import tr
 from openpilot.system.ui.sunnypilot.lib.utils import NoElideButtonAction
@@ -159,6 +159,19 @@ class TorqueSettingsLayout(Widget):
                              "the car. On by default."),
     )
 
+    self._inster_coop_toggle = toggle_item_sp(
+      param=COOP_PARAM,
+      title=lambda: tr("Inster: Cooperative Steering (experimental)"),
+      description=lambda: tr("Hyundai Inster only, with the steering-angle controller. While you hold the wheel against the controller " +
+                             "(from about 20-60 raw of hand torque) its integrator stops building up against you, and when you clearly " +
+                             "override (150-250 raw against its request) the whole request fades out quickly and comes back smoothly " +
+                             "after you let go. A hand resting on the wheel with some weight therefore moves the car more than before " +
+                             "(simulation, straight road at 50 km/h: about 2 m sideways in 4 s at a steady 120 raw, 0.4 m without this). Off: " +
+                             "the " +
+                             "controller works against your hand as before 22 Dec 2026 (its integrator still holds while you steer). " +
+                             "Takes effect at the next drive. Not validated on the car. On by default."),
+    )
+
     self._inster_mpc_ramp_toggle = toggle_item_sp(
       param=MPC_RAMP_PARAM,
       title=lambda: tr("Inster: Ramp-Aware MPC (experimental)"),
@@ -186,6 +199,7 @@ class TorqueSettingsLayout(Widget):
       self._inster_soft_p_toggle,
       self._inster_mpc_toggle,
       self._inster_mpc_ramp_toggle,
+      self._inster_coop_toggle,
     ]
     return items
 
@@ -215,6 +229,9 @@ class TorqueSettingsLayout(Widget):
     # ramp-aware MPC: under the MPC, shown only while the MPC switch is shown and on (same change rules)
     self._inster_mpc_ramp_toggle.set_visible(self._inster_mpc_toggle.is_visible and self._inster_mpc_toggle.action_item.get_state())
     self._inster_mpc_ramp_toggle.action_item.set_enabled(ui_state.is_offroad() and not nnlc_enabled)
+    # cooperative steering: part of the steering-angle controller, shown only while that is on (same change rules)
+    self._inster_coop_toggle.set_visible(inster and self._inster_angle_pi_toggle.action_item.get_state())
+    self._inster_coop_toggle.action_item.set_enabled(ui_state.is_offroad() and not nnlc_enabled)
     if not ui_state.params.get_bool("LiveTorqueParamsToggle"):
       ui_state.params.remove("LiveTorqueParamsRelaxedToggle")
       self._relaxed_tune_toggle.action_item.set_state(False)

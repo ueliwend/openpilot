@@ -104,6 +104,11 @@ class ControlsExt(ModelStateBase):
     CC_SP.intelligentCruiseButtonManagement.sendButton = icbm_src.sendButton
     CC_SP.intelligentCruiseButtonManagement.vTarget = icbm_src.vTarget
 
+    # Inster lateral fault containment (task 2026-12-23-04): set only after a fault, so a healthy drive's message stays as before
+    lat_guard = getattr(self, 'lat_guard', None)
+    if lat_guard is not None and lat_guard.guards.off:
+      CC_SP.insterAddOnsOff = lat_guard.guards.names
+
     return CC_SP
 
   @staticmethod

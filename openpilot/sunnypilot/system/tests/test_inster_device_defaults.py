@@ -41,6 +41,8 @@ DEVICE_DEFAULTS = {
   # owner, 23 Dec 2026 11:54: Keep Right is switched off on roads with a centre line and on motorways (Right line: Keep Right off on
   # marked roads, on by default; a stored "off" is kept)
   "KeepRightMarkedRoadsOff": True,
+  # task 2026-12-23-04: settings for two behaviours that had none, default = the car as it is (on)
+  "KeepRightDriverLine": True, "InsterCooperativeSteering": True,
 }
 # owner, 21 Nov 2026 (E13, standing rule: his newest settings are the branch defaults): values of route 0000006b's initData (22 Nov 2026)
 OWNER_DEFAULTS_22NOV = {

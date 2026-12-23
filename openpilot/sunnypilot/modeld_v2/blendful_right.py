@@ -1157,6 +1157,9 @@ class RightInputs:
   road_gate: bool = False
   map_marked: bool = False  # map hint for RoadGate: mapd's speed limit >= GATE_MAP_SPEED or a mapped motorway exit ahead
   gate_factor: float = 1.0  # RoadGate's factor g of this frame, set by BlendfulCorrection (direct callers: 1 = no gate)
+  # KeepRightDriverLine (setting, default on; task 2026-12-23-04): follow the driver's line.  Off = the class is reset every frame (as at a
+  # lane change), an adopted line is released through the final limiter
+  driver_line: bool = True
 
 
 @dataclass
@@ -1916,7 +1919,8 @@ class BlendfulCorrection:
       # adopted line is forgotten, not re-applied when the yield ends
       event = bool(p.left_blinker or p.right_blinker or res.episode or res.no_growth or res.own_yield or
                    (right_runs and res.log.get('f_jump', 1.0) == 0.0))
-      delta = self.driver.update(mo, v_lim, p.driver_torque, dt_d, run=bool(p.lat_active) and not res.fading, event=event)
+      delta = self.driver.update(mo, v_lim, p.driver_torque, dt_d, run=bool(p.lat_active) and not res.fading and bool(p.driver_line),
+                                 event=event)
       if delta != 0.0:
         self.k_drv = 6.0 * driver_line_fit_gain(v_lim) * delta / profile_length(v_lim) ** 2
         k0_target = k0_target + self.k_drv

@@ -516,6 +516,10 @@ struct CarControlSP @0xa5cd762cd951a455 {
   leadOne @2 :LeadData;
   leadTwo @3 :LeadData;
   intelligentCruiseButtonManagement @4 :IntelligentCruiseButtonManagement;
+  # Inster fault containment (inster-dev task controller-tuning 2026-12-23-04): controlsd's lateral add-ons switched off for this drive
+  # after an exception or a non-finite value ("lateral": the Inster steering controller, stock v0 torque controller in its place;
+  # "lateralStock": that fallback failed too, torque 0; "crawlPlan"); empty on a healthy drive. selfdrived shows insterAddOnFault
+  insterAddOnsOff @5 :List(Text);
 
   struct Param {
     key @0 :Text;
@@ -708,6 +712,10 @@ struct ModelDataV2SP @0xa1680744031fdb2d {
   # blind-spot hold (owner 21 Nov 2026): lamp on now or within BSM_HOLD_TIME after it went off (blocks a lane-change start that side)
   leftLaneChangeBlindspotBlock @97 :Bool;
   rightLaneChangeBlindspotBlock @98 :Bool;
+
+  # fault containment (inster-dev task controller-tuning 2026-12-23-04): modeld's add-ons switched off for this drive after an exception
+  # or a non-finite value ("keepRight", "keepRightLog"); empty on a healthy drive. selfdrived shows insterAddOnFault (visual only)
+  insterAddOnsOff @99 :List(Text);
 
 
   enum TurnDirection {

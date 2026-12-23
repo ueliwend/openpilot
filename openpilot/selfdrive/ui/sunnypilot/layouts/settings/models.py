@@ -111,7 +111,8 @@ class ModelsLayout(Widget):
                              " Keep Right gives way within about a second while you hold the wheel against it, and comes back as smoothly" +
                              " after you let go. If you clearly hold a different line for a few seconds, Blendful slowly moves its line there" +
                              " until little hand force is needed, keeps it for about 300 m after you let go, then slowly returns (sooner at" +
-                             " a blinker, junction or lane change). The cyan line is as strong as Keep Right's pull.")
+                             " a blinker, junction or lane change; setting <b>Follow the driver's line</b>). The cyan line is as strong as" +
+                             " Keep Right's pull.")
     self.blendful_selector = multiple_button_item_sp(tr("Blendful (Alpha)"), self._blendful_desc,
                                                      [tr("Off"), tr("Regular"), tr("Right line")], 0, style.BUTTON_ACTION_WIDTH,
                                                      callback=self._on_blendful_selected, inline=False)
@@ -130,6 +131,16 @@ class ModelsLayout(Widget):
                                                  " fading in over 100 m, so short unmarked pieces between marked roads keep it off." +
                                                  " Off: Keep Right on every road, as before."),
                                               param="KeepRightMarkedRoadsOff")
+    self.kr_driver_line = toggle_item_sp(tr("Follow the driver's line"),
+                                         tr("Blendful (Regular and Right line): if you clearly hold a different line for a few seconds" +
+                                            " (steady hand force of about 50 raw or more over some 20-80 m), Blendful slowly moves the line it" +
+                                            " steers to toward your side (at most 1.0 m, staying clear of the lane lines and road edges) until" +
+                                            " little hand force is needed; it keeps that line for about 300 m after you let go, then slowly" +
+                                            " returns (sooner at a blinker, junction, lane change or where a lane line ends). It acts only" +
+                                            " while both lane lines are seen clearly: on marked roads and motorways (also where Keep Right" +
+                                            " is off) and on roads with lines on both sides, not on roads without lines or with a right line" +
+                                            " only. Off: Blendful keeps its own line; a line already moved returns smoothly."),
+                                         param="KeepRightDriverLine")
 
     self.camera_offset = option_item_sp(tr("Adjust Camera Offset"), "CameraOffset", -35, 35,
                                         tr("Virtually shift camera's perspective to move model's center to Left(+ values) or Right (- values)"),
@@ -137,7 +148,7 @@ class ModelsLayout(Widget):
                                         lambda v: f"{v / 100:.2f} m")
 
     self.items = [self.small_model_item, self.big_model_item, self.cancel_download_item, self.download_item, self.refresh_item, self.clear_cache_item,
-                  self.blendful_selector, self.blendful_gap_low, self.blendful_gap_high, self.kr_marked_roads_off, self.lane_turn_desire_toggle,
+                  self.blendful_selector, self.blendful_gap_low, self.blendful_gap_high, self.kr_marked_roads_off, self.kr_driver_line, self.lane_turn_desire_toggle,
                   self.lane_turn_value_control, self.lagd_toggle, self.delay_control, self.camera_offset]
 
   @staticmethod
@@ -370,6 +381,8 @@ class ModelsLayout(Widget):
     self.blendful_gap_high.set_visible(right_line)
     self.kr_marked_roads_off.action_item.set_state(ui_state.params.get_bool("KeepRightMarkedRoadsOff"))
     self.kr_marked_roads_off.set_visible(right_line)
+    self.kr_driver_line.action_item.set_state(bool(ui_state.params.get("KeepRightDriverLine", return_default=True)))
+    self.kr_driver_line.set_visible(blendful_allowed and selected in (1, 2))
 
     blendful_desc = self._blendful_desc if blendful_allowed else \
       f"<b>{tr('Select a non-Default model to use Blendful.')}</b><br><br>{self._blendful_desc}"

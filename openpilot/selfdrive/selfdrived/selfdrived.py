@@ -32,7 +32,7 @@ from openpilot.sunnypilot import get_sanitize_int_param
 from openpilot.sunnypilot.selfdrive.car.car_specific import CarSpecificEventsSP
 from openpilot.sunnypilot.selfdrive.car.intelligent_cruise_button_management.controller import IntelligentCruiseButtonManagement
 from openpilot.sunnypilot.selfdrive.selfdrived.button_state_tracker import ButtonStateTracker
-from openpilot.sunnypilot.selfdrive.selfdrived.events import EventsSP, ROAD_EDGE_EXIT_QUIET
+from openpilot.sunnypilot.selfdrive.selfdrived.events import EventsSP, ROAD_EDGE_EXIT_QUIET, lateral_addons_off
 
 REPLAY = "REPLAY" in os.environ
 SIMULATION = "SIMULATION" in os.environ
@@ -100,7 +100,8 @@ class SelfdriveD:
     # TODO: de-couple selfdrived with card/conflate on carState without introducing controls mismatches
     self.car_state_sock = messaging.sub_sock('carState', timeout=20)
 
-    ignore = self.sensor_packets + self.gps_packets + ['alertDebug', 'lateralManeuverPlan'] + ['modelDataV2SP', 'longitudinalPlanSP', 'liveMapDataSP']
+    ignore = self.sensor_packets + self.gps_packets + ['alertDebug', 'lateralManeuverPlan'] + ['modelDataV2SP', 'longitudinalPlanSP', 'liveMapDataSP'] + \
+             ['carControlSP']  # Inster lateral fault containment (task 2026-12-23-04): read for insterAddOnsOff only
     if SIMULATION:
       ignore += ['cabinCameraState', 'managerState']
     if REPLAY:
@@ -110,7 +111,7 @@ class SelfdriveD:
                                    'carOutput', 'driverMonitoringState', 'longitudinalPlan', 'deviceMotion', 'lateralDelay',
                                    'managerState', 'vehicleParameters', 'radarState', 'lateralTorqueParameters',
                                    'controlsState', 'carControl', 'driverAssistance', 'alertDebug', 'userBookmark',
-                                   'lateralManeuverPlan', 'modelDataV2SP', 'longitudinalPlanSP', 'liveMapDataSP'] + \
+                                   'lateralManeuverPlan', 'modelDataV2SP', 'longitudinalPlanSP', 'liveMapDataSP', 'carControlSP'] + \
                                    self.camera_packets + self.sensor_packets + self.gps_packets,
                                   ignore_alive=ignore, ignore_avg_freq=ignore,
                                   ignore_valid=ignore, frequency=int(1/DT_CTRL))
@@ -272,6 +273,10 @@ class SelfdriveD:
         set_offroad_alert("Offroad_DriverMonitoringUncertain", True)
         self.dm_uncertain_alerted = True
       self.events_sp.add_from_msg(self.sm['longitudinalPlanSP'].events)
+      # Inster (task 2026-12-23-04): Keep Right in modeld or the steering controller in controlsd had a fault and is off for this drive
+      # (stock behaviour in its place): the same visual alert as the speed add-ons (plannerd), once
+      if lateral_addons_off(self.sm) and custom.OnroadEventSP.EventName.insterAddOnFault not in self.events_sp.names:
+        self.events_sp.add(custom.OnroadEventSP.EventName.insterAddOnFault)
 
     # Add car events, ignore if CAN isn't valid
     if CS.canValid:

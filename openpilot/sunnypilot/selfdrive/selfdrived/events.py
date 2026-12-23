@@ -360,6 +360,9 @@ EVENTS_SP: dict[int, dict[str, Alert | AlertCallbackType]] = {
       Priority.LOW, VisualAlert.none, AudibleAlert.none, .2),
   },
 
+  # Inster (task 2026-12-23-04): the same alert when Keep Right in modeld (modelDataV2SP.insterAddOnsOff) or the Inster steering
+  # controller in controlsd (carControlSP.insterAddOnsOff) is off for the drive after a fault; raised by selfdrived (lateral_addons_off)
+
   # Inster (task -1295-, review R1): in this cycle the plan could not use a lead or the driving model (non-finite value), or the
   # known-distance rule faulted while it was braking (its braking is released as a ramp). Keeps a sound (owner 18 Dec 16:09: sound
   # only where the driver must act at once): the car may not slow for what is ahead
@@ -379,3 +382,10 @@ EVENTS_SP: dict[int, dict[str, Alert | AlertCallbackType]] = {
       Priority.LOW, VisualAlert.none, AudibleAlert.prompt, 2.),
   },
 }
+
+
+def lateral_addons_off(sm) -> list[str]:
+  """names of the lateral add-ons switched off for this drive after a fault (task 2026-12-23-04): modeld's ("modeld.<name>",
+  modelDataV2SP.insterAddOnsOff) and controlsd's ("controlsd.<name>", carControlSP.insterAddOnsOff); empty on a healthy drive"""
+  return [f"modeld.{n}" for n in sm['modelDataV2SP'].insterAddOnsOff] + \
+         [f"controlsd.{n}" for n in sm['carControlSP'].insterAddOnsOff]

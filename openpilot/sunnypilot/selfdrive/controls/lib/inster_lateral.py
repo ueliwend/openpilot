@@ -618,6 +618,10 @@ COOP_TAU_RISE = 0.15               # s per stage, g back after the let-go
 COOP_PRESSED_TAU_FALL = 0.02       # s per stage, g_prs at steeringPressed
 COOP_FULL_TAU_FALL = 0.05          # s per stage, g_out at a full override
 COOP_FULL_TAU_RISE = 0.2           # s per stage, g_out back after the let-go
+# Setting (task 2026-12-23-04; default on = the behaviour of push 14): off = the integrator and the whole request do not yield to the
+# driver's torque (i_scale = g_out = p_scale = 1 exactly, as before push 14); the integrator still freezes while steeringPressed and D still
+# fades at steeringPressed (g_prs, continuous). Read once when controlsd starts (the next drive).
+COOP_PARAM = "InsterCooperativeSteering"
 
 
 class _TwoStageFactor:
@@ -646,8 +650,9 @@ class InsterDriverCooperation:
   """the factors above, once per active step before the PID update (reset() on every inactive step: g, g_i and g_prs start at the
   first active step's own values; g_out at 1, its measure needs a last request)."""
 
-  def __init__(self, dt: float):
+  def __init__(self, dt: float, enabled: bool = True):
     self.dt = dt
+    self.enabled = enabled  # COOP_PARAM
     self.a_tq = 1.0 - math.exp(-dt / COOP_TQ_TAU)
     self.a_dir = 1.0 - math.exp(-dt / COOP_DIR_TAU)
     self.f_g = _TwoStageFactor(dt, COOP_TAU_FALL, COOP_TAU_RISE)
@@ -690,6 +695,8 @@ class InsterDriverCooperation:
     u = 1.0 - _smoothstep((self.against_p - COOP_TORQUE[0]) / (COOP_TORQUE[1] - COOP_TORQUE[0]))
     u_i = 1.0 - _smoothstep((abs(self.tq) - COOP_I_TORQUE[0]) / (COOP_I_TORQUE[1] - COOP_I_TORQUE[0]))
     u_out = 1.0 - _smoothstep((self.against_out - COOP_FULL_TORQUE[0]) / (COOP_FULL_TORQUE[1] - COOP_FULL_TORQUE[0]))
+    if not self.enabled:  # setting off: nothing yields to the driver's torque (every factor stays exactly 1.0, g_prs as before)
+      u = u_i = u_out = 1.0
     self.g = self.f_g.update(u)
     direction = p_full / (abs(p_full) + COOP_P_EPS) * self.tq_dir / (abs(self.tq_dir) + COOP_TORQUE[0])
     self.p_scale = 1.0 - (1.0 - self.g) * _smoothstep(2.0 * direction)

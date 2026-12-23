@@ -45,6 +45,7 @@ from openpilot.sunnypilot.modeld_v2.blendful_right import (MODE_OFF, BlendfulCor
                                                            mode_from_params)
 from openpilot.sunnypilot.modeld_v2.radar_clearance import RadarFrame, read_radar_tracks_ok
 from openpilot.sunnypilot.modeld_v2.plan_correction import shift_plan
+from openpilot.sunnypilot.modeld_v2.keep_right_guard import KeepRightGuard
 from openpilot.sunnypilot.modeld_v2.constants import ModelConstants, Plan
 from openpilot.sunnypilot.modeld_v2.meta_helper import load_meta_constants
 from openpilot.sunnypilot.modeld_v2.camera_offset_helper import CameraOffsetHelper
@@ -401,10 +402,12 @@ def main(demo=False):
   RELC = RoadEdgeLaneChangeController()
   blendful = Blendful()  # regular upstream Blendful: today's add-on in mode Off, the reference instance in Regular / Right line
   blendful_ctl = BlendfulCorrection(reference=blendful)
+  kr_guard = KeepRightGuard()  # fault containment of Keep Right (task 2026-12-23-04): off for the drive after a fault, visual alert
   blendful_enabled = False
   blendful_kind = 0
   blendful_gaps = (0.5, 1.0)
   kr_road_gate = True  # KeepRightMarkedRoadsOff
+  kr_driver_line = True  # KeepRightDriverLine (task 2026-12-23-04)
   blendful_last_eof = 0  # timestamp_eof of the previous model frame: the true frame interval for the A8 filters and target
   radar_tracks_ok = read_radar_tracks_ok(params)  # the car's radar configuration publishes side tracks (A8 B6a health, review R3-B1)
 
@@ -454,6 +457,7 @@ def main(demo=False):
       blendful_kind = int(params.get("BlendfulMode", return_default=True))
       blendful_gaps = (float(params.get("BlendfulRightGapLow", return_default=True)), float(params.get("BlendfulRightGapHigh", return_default=True)))
       kr_road_gate = params.get_bool("KeepRightMarkedRoadsOff")
+      kr_driver_line = bool(params.get("KeepRightDriverLine", return_default=True))
       radar_tracks_ok = read_radar_tracks_ok(params)
     lat_delay = fixed_or_learned(inster_mpc_fixed, 'lat_delay', model.lat_delay) + model.LAT_SMOOTH_SECONDS
     if sm.updated["extrinsicsCalibration"] and sm.seen['narrowRoadCameraState'] and sm.seen['deviceState']:
@@ -531,32 +535,38 @@ def main(demo=False):
         prev_action.desiredCurvature = sm['controlsState'].curvature
       blendful_active = desire == log.Desire.none and DH.lane_change_state == log.LaneChangeState.off
       blendful_mode = mode_from_params(blendful_enabled, blendful_kind)
-      if blendful_mode != MODE_OFF or blendful_ctl.releasing:  # a mode switch to Off releases the correction first (2.0 m/s^3)
-        sm_car = sm['carState']
-        frame_dt = (meta_main.timestamp_eof - blendful_last_eof) * 1e-9 if blendful_last_eof else DT_MDL
-        rt = sm['radarTracks']
-        radar = RadarFrame(tracks=[(pt.trackId, pt.dRel, pt.yRel, pt.vRel) for pt in rt.points],
-                           age=(time.monotonic() - sm.recv_time['radarTracks']) if sm.seen['radarTracks'] else float('inf'),
-                           fault=(not sm.seen['radarTracks']) or (not sm.valid['radarTracks']) or any(rt.errors.to_dict().values())
-                           or not radar_tracks_ok,
-                           new=bool(sm.updated['radarTracks']), right_blindspot=bool(sm_car.rightBlindspot), config_ok=radar_tracks_ok)
-        rl_inputs = RightInputs(frame_dt=frame_dt, gap_low=blendful_gaps[0], gap_high=blendful_gaps[1], c_set=camera_offset_helper.camera_offset,
-                                c_applied=camera_offset_helper.actual_camera_offset, left_blinker=bool(sm_car.leftBlinker),
-                                right_blinker=bool(sm_car.rightBlinker), radar=radar, lat_active=bool(sm['carControl'].latActive),
-                                driver_torque=float(sm_car.steeringTorque),  # B3c: Keep Right gives way to the driver's torque
-                                road_gate=kr_road_gate, map_marked=map_marked_hint(sm))
 
-        def _correction(kappa_m, mo=model_output, mode=blendful_mode, inputs=rl_inputs, v=v_ego, act=blendful_active, t_a=lat_action_t):
-          k0 = blendful_ctl.update(mo, v, act, kappa_m, t_a, mode, inputs)
+      def _stock_action(mo=model_output, pa=prev_action, t_a=lat_action_t, t_l=long_action_t, v=v_ego, act=blendful_active):
+        # Off: today's car, bit for bit (also the fallback after a Keep Right fault, keep_right_guard.py)
+        return model.get_action_from_model(mo, pa, t_a, t_l, v, partial(blendful.update, mo, v, act, enabled=False))
+
+      if not kr_guard.ok:  # Keep Right had a fault this drive: its correction glides out, then the stock path (keep_right_guard.py)
+        action = kr_guard.release_action(model, model_output, prev_action, lat_action_t, long_action_t, v_ego, _stock_action)
+      elif blendful_mode != MODE_OFF or blendful_ctl.releasing:  # a mode switch to Off releases the correction first (2.0 m/s^3)
+        def _correction(kappa_m, mo=model_output, mode=blendful_mode, v=v_ego, act=blendful_active, t_a=lat_action_t):
+          # Keep Right's inputs and update, under its fault containment (keep_right_guard.py, task 2026-12-23-04)
+          sm_car = sm['carState']
+          frame_dt = (meta_main.timestamp_eof - blendful_last_eof) * 1e-9 if blendful_last_eof else DT_MDL
+          rt = sm['radarTracks']
+          radar = RadarFrame(tracks=[(pt.trackId, pt.dRel, pt.yRel, pt.vRel) for pt in rt.points],
+                             age=(time.monotonic() - sm.recv_time['radarTracks']) if sm.seen['radarTracks'] else float('inf'),
+                             fault=(not sm.seen['radarTracks']) or (not sm.valid['radarTracks']) or any(rt.errors.to_dict().values())
+                             or not radar_tracks_ok,
+                             new=bool(sm.updated['radarTracks']), right_blindspot=bool(sm_car.rightBlindspot), config_ok=radar_tracks_ok)
+          rl_inputs = RightInputs(frame_dt=frame_dt, gap_low=blendful_gaps[0], gap_high=blendful_gaps[1], c_set=camera_offset_helper.camera_offset,
+                                  c_applied=camera_offset_helper.actual_camera_offset, left_blinker=bool(sm_car.leftBlinker),
+                                  right_blinker=bool(sm_car.rightBlinker), radar=radar, lat_active=bool(sm['carControl'].latActive),
+                                  driver_torque=float(sm_car.steeringTorque),  # B3c: Keep Right gives way to the driver's torque
+                                  road_gate=kr_road_gate, map_marked=map_marked_hint(sm), driver_line=kr_driver_line)
+          k0 = blendful_ctl.update(mo, v, act, kappa_m, t_a, mode, rl_inputs)
           return k0, blendful_ctl.gain
         t_blendful = time.perf_counter()
-        action = model.get_action_from_model(model_output, prev_action, lat_action_t, long_action_t, v_ego, correction=_correction)
+        action = kr_guard.action(model, model_output, prev_action, lat_action_t, long_action_t, v_ego, _correction, _stock_action)
         # the whole Blendful part of this frame (design D): both instances, filters, radar check, targets, fit, the plan shift and the
         # desired-curvature recomputation from the shifted plan; logged as blendfulUpdateTime
         blendful_ctl.update_ms = (time.perf_counter() - t_blendful) * 1e3
       else:  # Off: today's car, bit for bit
-        action = model.get_action_from_model(model_output, prev_action, lat_action_t, long_action_t, v_ego,
-                                             partial(blendful.update, model_output, v_ego, blendful_active, enabled=False))
+        action = _stock_action()
       blendful_last_eof = meta_main.timestamp_eof
       prev_action = action
       fill_model_msg(drivingdata_send, modelv2_send, model_output, action,
@@ -583,7 +593,9 @@ def main(demo=False):
       mdv2sp_send.modelDataV2SP.blendfulLeftProb = blendful.l_prob
       mdv2sp_send.modelDataV2SP.blendfulRightProb = blendful.r_prob
       mdv2sp_send.modelDataV2SP.blendfulLaneWidth = float(blendful.lane_width.x)
-      fill_log(bi_send.blendfulInster, blendful_ctl, blendful_mode, v_ego)
+      kr_guard.fill_log(fill_log, bi_send.blendfulInster, blendful_ctl, blendful_mode, v_ego)
+      if kr_guard.guards.off:  # set only after a fault: a healthy drive's message stays as before
+        mdv2sp_send.modelDataV2SP.insterAddOnsOff = kr_guard.guards.names
       drivingdata_send.drivingModelData.meta.laneChangeState = DH.lane_change_state
       drivingdata_send.drivingModelData.meta.laneChangeDirection = DH.lane_change_direction
 

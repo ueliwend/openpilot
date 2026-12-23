@@ -20,7 +20,7 @@ from openpilot.sunnypilot.selfdrive.controls.lib.inster_lateral import ANGLE_PI_
                                                                        ANGLE_PI_MPC_KD, ANGLE_PI_MPC_KI, ANGLE_PI_MPC_KP, \
                                                                        InsterStictionFriction, InsterWheelRateFilter, STEER_MAX_RAW, \
                                                                        angle_error, angle_lateral_controller, angle_pi_gain, angle_pi_log_version, \
-                                                                       freeze_angle_integrator, InsterDriverCooperation, \
+                                                                       freeze_angle_integrator, InsterDriverCooperation, COOP_PARAM, \
                                                                        ff_lat_accel_equivalent, is_inster, soft_p_sigma
 from openpilot.sunnypilot.selfdrive.controls.lib.latcontrol_torque_ext import LatControlTorqueExt
 
@@ -48,7 +48,9 @@ VERSION = 0
 
 
 class LatControlTorque(LatControl):
-  def __init__(self, CP, CP_SP, CI, dt):
+  def __init__(self, CP, CP_SP, CI, dt, inster: bool = True):
+    """inster False: the stock v0 controller even on the Inster (all Inster switches off; controlsd keeps one as the fallback after a
+    fault of the Inster controller, inster-dev task controller-tuning 2026-12-23-04)"""
     super().__init__(CP, CP_SP, CI, dt)
     self.torque_params = CP.lateralTuning.torque.as_builder()
     self.torque_from_lateral_accel = CI.torque_from_lateral_accel()
@@ -79,7 +81,7 @@ class LatControlTorque(LatControl):
     self.inster_mpc_overrun = False
     self.inster_mpc_overrun_log_t = -1e9
     self.inster_fixed = None   # MPC_FIXED while InsterMPC is selected (learned delay / steer ratio / stiffness / offset held), else None
-    if is_inster(CP):
+    if inster and is_inster(CP):
       self._init_inster(Params(), CP)
 
   def _init_inster(self, params, CP):
@@ -181,7 +183,7 @@ class LatControlTorque(LatControl):
       # cooperative steering with the driver's torque (inster_lateral.py, since 22 Dec 2026): the integrator's updates against him, D at
       # steeringPressed and, at a full override, the whole request give way continuously to the driver's torque against them (V2: P is
       # not faded, COOP_TORQUE)
-      self.inster_coop = InsterDriverCooperation(self.dt)
+      self.inster_coop = InsterDriverCooperation(self.dt, enabled=bool(params.get(COOP_PARAM, return_default=True)))
       self.inster_coop_last_control = 0.0
 
   def update_torque_parameters(self, latAccelFactor, latAccelOffset, friction):
