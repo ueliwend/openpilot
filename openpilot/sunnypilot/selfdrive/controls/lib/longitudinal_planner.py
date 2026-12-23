@@ -32,12 +32,19 @@ from openpilot.sunnypilot.mapd.motorway_exits import MotorwayExits
 from openpilot.sunnypilot.selfdrive.controls.lib.smart_cruise_control.map_controller import distance_to_point, TO_RADIANS, \
   TARGET_OFFSET
 from openpilot.sunnypilot.selfdrive.controls.lib.model_curve_speed import ModelCurveSpeed
+from openpilot.sunnypilot.selfdrive.controls.lib.inster_guard import AddOnGuards
+from openpilot.common.swaglog import cloudlog
 
 # Curves from the driving model's path (Inster O5, results/2026-12-20_curves): a curve speed per radius (model_curve_speed.py) and
 # the known-distance braking rule replace SCC Vision's curve target (which went through the cruise term at most 0.5 m/s^2)
 MODEL_CURVE_SPEED = True
 
 EventNameSP = custom.OnroadEventSP.EventName
+
+# add-ons of this class under fault containment (task -1295-; inster_guard.py): name published in longitudinalPlanSP.addOnsOff
+G_SCC = "smartCruiseControl"
+G_SLA = "speedLimitAssist"   # the speed-limit resolver and Speed Limit Assist (also its buttons, plannerd.py)
+G_E2E_ALERTS = "e2eAlerts"
 
 # Map curves (DESIGN.md §3.3): today's gentle strength unless the driving model's own path shows the same curve
 A_MAP_UNCONFIRMED = 0.5   # m/s^2, = A_CRUISE_MIN: what a map curve got before this change
@@ -52,6 +59,10 @@ VisionState = custom.LongitudinalPlanSP.SmartCruiseControl.VisionState
 
 class LongitudinalPlannerSP:
   def __init__(self, CP: structs.CarParams, CP_SP: structs.CarParamsSP, mpc):
+    if not hasattr(self, "guards"):   # LongitudinalPlanner sets it first (shared with its own add-ons and the MPC's)
+      self.guards = AddOnGuards("plannerd")
+    if not hasattr(self, "plan_faults"):
+      self.plan_faults = 0
     self.events_sp = EventsSP()
     self.resolver = SpeedLimitResolver()
     self.scc = SmartCruiseControl()
@@ -95,7 +106,8 @@ class LongitudinalPlannerSP:
 
   def model_curve_acting(self) -> bool:
     """the known-distance rule follows a model-curve target this cycle (braking or holding the curve speed)"""
-    return bool(self.kd.active and self.kd.source == KdSource.modelCurve)
+    # (off after a fault of the rule: its state is frozen at the fault, so the screen mark must not keep showing it; task -1295-)
+    return bool(self.guards.ok("knownDistance") and self.kd.active and self.kd.source == KdSource.modelCurve)
 
   def update_targets(self, sm: messaging.SubMaster, v_ego: float, a_ego: float, v_cruise: float) -> tuple[float, float]:
     CS = sm['carState']
@@ -105,24 +117,33 @@ class LongitudinalPlannerSP:
     long_enabled = sm['carControl'].enabled
     long_override = sm['carControl'].cruiseControl.override
 
-    # Smart Cruise Control
-    self.scc.update(sm, long_enabled, long_override, v_ego, a_ego, v_cruise)
+    # Smart Cruise Control (under fault containment, task -1295-: on a fault its targets drop out for the drive)
+    def scc_update():
+      self.scc.update(sm, long_enabled, long_override, v_ego, a_ego, v_cruise)
+      return (self.scc.vision.output_v_target, self.scc.vision.output_a_target, self.scc.map.output_v_target,
+              self.scc.map.output_a_target)
+    # +inf is a legitimate speed target there ("no limit": the vision controller's sqrt(A / 0)); for the speeds only NaN / -inf
+    # count as faults, the accelerations must be finite (review R2, finding 3)
+    scc_out = self.guards.call(G_SCC, None, scc_update, inputs=(v_ego, a_ego, v_cruise),
+                               check=lambda out: all(not math.isnan(out[i]) and out[i] != -math.inf for i in (0, 2)) and
+                               math.isfinite(out[1]) and math.isfinite(out[3]))
 
-    # Speed Limit Resolver
-    self.resolver.update(v_ego, sm)
+    # Speed Limit Resolver + Speed Limit Assist (one add-on for the guard: the assist reads the resolver)
+    def sla_update():
+      self.resolver.update(v_ego, sm)
+      has_speed_limit = self.resolver.speed_limit_valid or self.resolver.speed_limit_last_valid
+      self.sla.update(long_enabled, long_override, v_ego, a_ego, v_cruise_cluster, self.resolver.speed_limit,
+                      self.resolver.speed_limit_final_last, has_speed_limit, self.resolver.distance, self.events_sp)
+      return self.sla.output_v_target, self.sla.output_a_target
+    sla_out = self.guards.call(G_SLA, None, sla_update, inputs=(v_ego, a_ego, v_cruise_cluster))
 
-    # Speed Limit Assist
-    has_speed_limit = self.resolver.speed_limit_valid or self.resolver.speed_limit_last_valid
-    self.sla.update(long_enabled, long_override, v_ego, a_ego, v_cruise_cluster, self.resolver.speed_limit,
-                    self.resolver.speed_limit_final_last, has_speed_limit, self.resolver.distance, self.events_sp)
-
-    targets = {
-      LongitudinalPlanSource.cruise: (v_cruise, a_ego),
-      LongitudinalPlanSource.sccVision: (self.scc.vision.output_v_target, self.scc.vision.output_a_target),
-      LongitudinalPlanSource.sccMap: (self.scc.map.output_v_target, self.scc.map.output_a_target),
-      LongitudinalPlanSource.speedLimitAssist: (self.sla.output_v_target, self.sla.output_a_target),
-    }
-    if self.model_curve_replaces_vision():
+    targets = {LongitudinalPlanSource.cruise: (v_cruise, a_ego)}
+    if scc_out is not None:
+      targets[LongitudinalPlanSource.sccVision] = scc_out[0], scc_out[1]
+      targets[LongitudinalPlanSource.sccMap] = scc_out[2], scc_out[3]
+    if sla_out is not None:
+      targets[LongitudinalPlanSource.speedLimitAssist] = sla_out
+    if self.model_curve_replaces_vision() and LongitudinalPlanSource.sccVision in targets:
       del targets[LongitudinalPlanSource.sccVision]   # curves: model_curve_speed.py through the known-distance rule
 
     self.source = min(targets, key=lambda k: targets[k][0])
@@ -297,9 +318,38 @@ class LongitudinalPlannerSP:
       self.accel_boost = self.accel_boost_sp if self.accel_boost_sp.enabled and self.openpilot_longitudinal else AccelBoost()
 
     self.events_sp.clear()
-    self.e2e_alerts_helper.update(sm, self.events_sp)
+    self.guards.call(G_E2E_ALERTS, None, self.e2e_alerts_helper.update, sm, self.events_sp)
+
+  @staticmethod
+  def radar_addons_off(sm: messaging.SubMaster) -> list[str]:
+    """names of the add-ons radard switched off for this drive (radarState.insterAddOnsOff; task -1295-)"""
+    try:
+      radar = sm['radarState']
+    except KeyError:   # a caller without radarState (tests of this class alone)
+      return []
+    return [f"radard.{n}" for n in getattr(radar, 'insterAddOnsOff', [])]
 
   def publish_longitudinal_plan_sp(self, sm: messaging.SubMaster, pm: messaging.PubMaster) -> None:
+    plan_sp_send = None
+    if self.guards.ok("planSPFields"):   # after one fault: the plain message for the rest of the drive (no log spam)
+      try:
+        plan_sp_send = self._longitudinal_plan_sp_msg(sm)
+      except Exception:  # noqa: BLE001 -- a fault in an add-on's log fields must not end plannerd (task -1295-)
+        cloudlog.exception("longitudinalPlanSP: add-on fields failed; sent without them for this drive")
+        self.guards.disable("planSPFields", "exception while filling longitudinalPlanSP")
+    if plan_sp_send is None:
+      plan_sp_send = messaging.new_message('longitudinalPlanSP')
+      plan_sp_send.valid = sm.all_checks(service_list=['carState', 'controlsState'])
+      plan_sp_send.longitudinalPlanSP.events = self.events_sp.to_msg()
+    # set only after a fault: a healthy drive's message stays byte for byte as before
+    off = self.guards.names + self.radar_addons_off(sm)
+    if off:
+      plan_sp_send.longitudinalPlanSP.addOnsOff = off
+    if self.plan_faults:
+      plan_sp_send.longitudinalPlanSP.planFaults = int(self.plan_faults)
+    pm.send('longitudinalPlanSP', plan_sp_send)
+
+  def _longitudinal_plan_sp_msg(self, sm: messaging.SubMaster):
     plan_sp_send = messaging.new_message('longitudinalPlanSP')
 
     plan_sp_send.valid = sm.all_checks(service_list=['carState', 'controlsState'])
@@ -436,4 +486,4 @@ class LongitudinalPlannerSP:
     e2eAlerts.greenLightAlert = self.e2e_alerts_helper.green_light_alert
     e2eAlerts.leadDepartAlert = self.e2e_alerts_helper.lead_depart_alert
 
-    pm.send('longitudinalPlanSP', plan_sp_send)
+    return plan_sp_send

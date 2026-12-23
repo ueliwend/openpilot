@@ -6,7 +6,7 @@ from openpilot.common.params import Params
 from openpilot.common.realtime import Priority, config_realtime_process
 from openpilot.common.swaglog import cloudlog
 from openpilot.selfdrive.controls.lib.ldw import LaneDepartureWarning
-from openpilot.selfdrive.controls.lib.longitudinal_planner import LongitudinalPlanner
+from openpilot.selfdrive.controls.lib.longitudinal_planner import LongitudinalPlanner, G_SLA
 import openpilot.cereal.messaging as messaging
 
 
@@ -34,7 +34,8 @@ def main():
 
   while True:
     sm.update()
-    longitudinal_planner.sla.update_buttons(sm['selfdriveStateSP'].buttonsReleaseToggle)
+    # Speed Limit Assist's buttons, under the planner's fault containment (task -1295-; off for the drive after a fault)
+    longitudinal_planner.guards.call(G_SLA, None, longitudinal_planner.sla.update_buttons, sm['selfdriveStateSP'].buttonsReleaseToggle)
     if sm.updated['modelV2']:
       longitudinal_planner.update(sm)
       longitudinal_planner.publish(sm, pm)

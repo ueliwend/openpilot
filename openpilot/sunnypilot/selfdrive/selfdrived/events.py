@@ -349,6 +349,28 @@ EVENTS_SP: dict[int, dict[str, Alert | AlertCallbackType]] = {
       Priority.MID, VisualAlert.none, AudibleAlert.prompt, 4.),
   },
 
+  # Inster (task -1295-): an add-on of plannerd / radard had a fault (exception or non-finite value) and is off for this drive
+  # (stock behaviour in its place), or the planner had to replace a non-finite value within the last 3 s. Advisory: shown, no
+  # sound (owner 18 Dec 16:09): the car keeps driving on the stock path; nothing has to be done at once
+  EventNameSP.insterAddOnFault: {
+    ET.PERMANENT: Alert(
+      "Inster add-on fault: stock behaviour",
+      "Drive on normally; report this drive",
+      AlertStatus.normal, AlertSize.mid,
+      Priority.LOW, VisualAlert.none, AudibleAlert.none, .2),
+  },
+
+  # Inster (task -1295-, review R1): in this cycle the plan could not use a lead or the driving model (non-finite value), or the
+  # known-distance rule faulted while it was braking (its braking is released as a ramp). Keeps a sound (owner 18 Dec 16:09: sound
+  # only where the driver must act at once): the car may not slow for what is ahead
+  EventNameSP.insterPlanBlind: {
+    ET.WARNING: Alert(
+      "Planner input invalid",
+      "Brake yourself if needed",
+      AlertStatus.userPrompt, AlertSize.mid,
+      Priority.MID, VisualAlert.none, AudibleAlert.prompt, .5),
+  },
+
   EventNameSP.bigModelReady: {
     ET.PERMANENT: Alert(
       "Big Model Ready",

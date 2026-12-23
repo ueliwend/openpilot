@@ -737,6 +737,8 @@ struct RadarState @0x9a185389d6fdd05f {
 
   leadOne @3 :LeadData;
   leadTwo @4 :LeadData;
+  # Inster (task -1295-): radard's add-ons switched off for this drive after a fault (set only after one)
+  insterAddOnsOff @14 :List(Text);
 
   struct LeadData {
     dRel @0 :Float32;  # m from the front bumper of the car

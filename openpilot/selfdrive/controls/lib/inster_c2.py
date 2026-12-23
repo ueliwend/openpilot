@@ -54,7 +54,11 @@ def c2_follow(a: float, j: float, goal: float, j_down: float, j_up: float, snap:
   return a + j * dt, j
 
 
-def smin(a: float, b: float, k: float = K_SMIN) -> float:
-  """smooth minimum (cubic polynomial; C2 in a and b): min(a, b) - k/6 * max(0, 1 - |a - b| / k)^3"""
+def smin(a: float, b: float, k: float = K_SMIN, fallback: float = 0.0) -> float:
+  """smooth minimum (cubic polynomial; C2 in a and b): min(a, b) - k/6 * max(0, 1 - |a - b| / k)^3. NaN-safe (task -1295-, C2
+  option C-A): a non-finite argument never wins, it is left out (the other one is returned as it is); with both non-finite the
+  finite `fallback` (the caller's coasting / fault value) is returned, never NaN"""
+  if not (math.isfinite(a) and math.isfinite(b)):
+    return a if math.isfinite(a) else (b if math.isfinite(b) else fallback)
   h = max(k - abs(a - b), 0.0) / k
   return min(a, b) - h * h * h * k / 6.0

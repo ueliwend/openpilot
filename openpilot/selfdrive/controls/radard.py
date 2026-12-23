@@ -13,6 +13,7 @@ from openpilot.common.realtime import DT_MDL, Priority, config_realtime_process
 from openpilot.common.swaglog import cloudlog
 from openpilot.common.simple_kalman import KF1D
 from openpilot.selfdrive.controls.lib.inster_lead import InsterLeadSource
+from openpilot.sunnypilot.selfdrive.controls.lib.inster_guard import AddOnGuards
 
 from opendbc.car import structs
 from opendbc.car.hyundai.values import HyundaiFlags
@@ -202,6 +203,7 @@ class RadarD:
     self.kalman_params = KalmanParams(DT_MDL)
     self.lead_prob_filters = [FirstOrderFilter(0.0, 0.2, DT_MDL) for _ in range(2)]
     self.inster_lead = InsterLeadSource(get_RadarState_from_vision, get_custom_yrel)
+    self.guards = AddOnGuards("radard")   # Inster add-ons of radard (task -1295-)
 
     self.v_ego = 0.0
     self.v_ego_hist = deque([0.0], maxlen=int(round(delay / DT_MDL))+1)
@@ -263,15 +265,23 @@ class RadarD:
       # conservative rule S7c + the still-target fix; it applies the low-speed override itself)
       lead_one = get_lead(self.v_ego, self.ready, self.tracks, leads_v3[0], model_v_ego, self.lead_prob_filters[0].x,
                           self.CP, self.CP_SP, low_speed_override=False)
-      self.radar_state.leadOne = self.inster_lead.update(lead_one, self.tracks, leads_v3[0], self.v_ego, model_v_ego,
-                                                         self.lead_prob_filters[0].x, self.ready, sm['modelV2'].position,
-                                                         self.CP, self.CP_SP, DT_MDL)
+      # under fault containment (task -1295-): on an exception or a non-finite field, radard's own lead (stock get_lead with its
+      # low-speed override) for the rest of the drive, published in radarState.insterAddOnsOff
+      def stock_lead():
+        return get_lead(self.v_ego, self.ready, self.tracks, leads_v3[0], model_v_ego, self.lead_prob_filters[0].x,
+                        self.CP, self.CP_SP, low_speed_override=True)
+      self.radar_state.leadOne = self.guards.call("leadSource", stock_lead, self.inster_lead.update, lead_one, self.tracks,
+                                                  leads_v3[0], self.v_ego, model_v_ego, self.lead_prob_filters[0].x, self.ready,
+                                                  sm['modelV2'].position, self.CP, self.CP_SP, DT_MDL,
+                                                  inputs=(self.v_ego, model_v_ego, lead_one))
       self.radar_state.leadTwo = get_lead(self.v_ego, self.ready, self.tracks, leads_v3[1], model_v_ego, self.lead_prob_filters[1].x,
                                           self.CP, self.CP_SP, low_speed_override=False)
 
   def publish(self, pm: messaging.PubMaster):
     assert self.radar_state is not None
 
+    if self.guards.off:   # set only after a fault: a healthy drive's message stays byte for byte as before (task -1295-)
+      self.radar_state.insterAddOnsOff = self.guards.names
     radar_msg = messaging.new_message("radarState")
     radar_msg.valid = self.radar_state_valid
     radar_msg.radarState = self.radar_state

@@ -1,3 +1,5 @@
+import math
+
 import numpy as np
 from opendbc.car.structs import car
 from openpilot.common.realtime import DT_CTRL
@@ -71,10 +73,19 @@ class LongControl:
         output_accel -= 1.0 * DT_CTRL  # m/s^2/s while trying to stop
       self.reset()
 
+    elif not (math.isfinite(a_target) and math.isfinite(CS.aEgo) and math.isfinite(CS.vEgo)):
+      # Inster (task -1295-, safety review L3): a non-finite target or measurement is never integrated (one NaN would latch the
+      # integrator until long control is off, and controlsd would then send 0 m/s^2 with cruise shown active). This cycle: no
+      # more than the last output and no push (never a sudden brake either), and the PID restarts as at engagement
+      self.reset()
+      output_accel = min(self.last_output_accel, 0.0)
     else:  # LongCtrlState.pid
       error = a_target - CS.aEgo
       output_accel = self.pid.update(error, speed=CS.vEgo,
                                      feedforward=a_target)
+      if not math.isfinite(output_accel):   # a non-finite gain or limit: the same, never kept in the PID's state
+        self.reset()
+        output_accel = min(self.last_output_accel, 0.0)
 
     self.last_output_accel = np.clip(output_accel, accel_limits[0], accel_limits[1])
     return self.last_output_accel

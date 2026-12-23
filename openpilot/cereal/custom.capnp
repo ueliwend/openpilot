@@ -208,6 +208,11 @@ struct LongitudinalPlanSP @0xf35cc4560bbf6ec2 {
   e2eAlerts @7 :E2eAlerts;
   knownDistance @8 :KnownDistanceBrake;
   freeRoadPickup @9 :FreeRoadPickup;
+  # Inster fault containment (task -1295-): add-ons switched off for this drive after an exception or a non-finite output
+  # (plannerd's own names, radard's as "radard.<name>"; set only after a fault), and the number of cycles in which the planner
+  # left out a non-finite term or replaced a non-finite output (0 = never)
+  addOnsOff @10 :List(Text);
+  planFaults @11 :UInt32;
 
   deprecated :group {
     dec @0 :DynamicExperimentalControlDEPRECATED;
@@ -480,6 +485,8 @@ struct OnroadEventSP @0xda96579883444c35 {
     bigModelReady @25;
     roundaboutGiveWay @26;
     roundaboutSlowdownEnded @27;
+    insterAddOnFault @28;
+    insterPlanBlind @29;
   }
 }
 

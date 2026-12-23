@@ -265,6 +265,7 @@ class LongitudinalMpc:
     # Inster 3C: smaller standstill gap behind a radar-confirmed lead (stop_gap.py); one state per lead slot
     self.stop_gap = [StopGapShift(dt), StopGapShift(dt)]
     self.stop_gap_shift = [0.0, 0.0]  # m, the shifts used in the last update (tests and logs)
+    self.guards = None  # AddOnGuards of the planner (task -1295-); None = no fault containment (tests that build the MPC alone)
     self.band_lead = None  # Inster following band (inster_follow_band.py): (dRel, vLead, aLeadK) of lead one as the cost sees it; None = the real lead
     self.reset()
     cloudlog.event("long_mpc_close_brake", comfort_brake=COMFORT_BRAKE, comfort_brake_close=COMFORT_BRAKE_CLOSE,
@@ -376,12 +377,22 @@ class LongitudinalMpc:
     # applied as a shift of that lead's obstacle over the whole horizon (cost and danger zone; FCW keeps the real lead)
     v0 = self.x0[1]
     desired_now = get_safe_obstacle_distance(v0, t_follow)
+    # Under fault containment when the planner hands its guards over (task -1295-): on a fault (exception or non-finite shift)
+    # both slots fall back to the stock gap (shift 0, no hold) for the rest of the drive
     for i, (lead, obstacle) in enumerate(((radarstate.leadOne, lead_0_obstacle), (radarstate.leadTwo, lead_1_obstacle))):
-      self.stop_gap_shift[i] = self.stop_gap[i].update(lead, v0, obstacle[0], desired_now, STOP_DISTANCE, v_ego_meas, standstill)
+      if self.guards is None:
+        self.stop_gap_shift[i] = self.stop_gap[i].update(lead, v0, obstacle[0], desired_now, STOP_DISTANCE, v_ego_meas, standstill)
+      else:
+        self.stop_gap_shift[i] = self.guards.call("stopGap", 0.0, self.stop_gap[i].update, lead, v0, obstacle[0], desired_now,
+                                                  STOP_DISTANCE, v_ego_meas, standstill,
+                                                  inputs=(v0, obstacle[0], desired_now, v_ego_meas))
+    if self.guards is not None and not self.guards.ok("stopGap"):
+      self.stop_gap_shift = [0.0, 0.0]
+    gap_on = self.guards is None or self.guards.ok("stopGap")
     # a lead held by stop_gap (near, still, lost by the radar) is taken as standing: no extrapolation of the camera's speed
-    if self.stop_gap[0].held:
+    if gap_on and self.stop_gap[0].held:
       lead_0_obstacle = np.full_like(lead_0_obstacle, lead_xv_0[0, 0])
-    if self.stop_gap[1].held:
+    if gap_on and self.stop_gap[1].held:
       lead_1_obstacle = np.full_like(lead_1_obstacle, lead_xv_1[0, 0])
     lead_0_obstacle = lead_0_obstacle + self.stop_gap_shift[0]
     lead_1_obstacle = lead_1_obstacle + self.stop_gap_shift[1]
